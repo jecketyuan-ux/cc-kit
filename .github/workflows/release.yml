@@ -1,0 +1,65 @@
+name: Release
+
+# Publishes to npm when a vX.Y.Z tag is pushed. Uses npm trusted publishing
+# (OIDC), so no NPM_TOKEN secret is stored. One-time setup on npmjs.com:
+# package settings → Trusted publishing → GitHub Actions, this repository,
+# workflow file "release.yml".
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for npm trusted publishing and provenance
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm 11.5.1 or later.
+      - name: Update npm
+        run: npm install --global npm@^11.5.1
+
+      - name: Install
+        run: npm ci
+
+      - name: Check tag matches package.json and src/version.ts
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8")).version;
+            const src = /"([^"]+)"/.exec(readFileSync("src/version.ts", "utf8"))?.[1];
+            const tag = process.env.GITHUB_REF_NAME;
+            if (tag !== `v${pkg}` || src !== pkg) {
+              console.error(`tag ${tag}, package.json ${pkg}, src/version.ts ${src}: these must match`);
+              process.exit(1);
+            }
+          '
+
+      - name: Lint and typecheck
+        run: |
+          npm run lint
+          npm run typecheck
+
+      # prepublishOnly builds and runs the full test suite again inside npm publish.
+      - name: Publish
+        run: npm publish --access public

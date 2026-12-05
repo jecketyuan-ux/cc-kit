@@ -1,3 +1,4 @@
+import { displayPath } from "./fs.js";
 import type { Diagnostic, Severity } from "./types.js";
 
 const MARK: Record<Severity, string> = {
@@ -6,8 +7,9 @@ const MARK: Record<Severity, string> = {
   info: "•",
 };
 
-export function formatDiagnostic(diag: Diagnostic): string {
-  const loc = diag.path ? ` (${diag.path})` : "";
+/** One report line; the path is shown relative to `cwd` (or `~`) when that is shorter. */
+export function formatDiagnostic(diag: Diagnostic, cwd: string = process.cwd()): string {
+  const loc = diag.path ? ` (${displayPath(diag.path, cwd)})` : "";
   return `${MARK[diag.severity]} [${diag.severity}] ${diag.message}${loc}`;
 }
 

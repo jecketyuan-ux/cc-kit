@@ -48,7 +48,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     diagnostics.push({
       severity: "info",
       code: "claude-md-ok",
-      message: `found project memory at ${claudeMd}`,
+      message: "found project memory",
       path: claudeMd,
     });
   }
