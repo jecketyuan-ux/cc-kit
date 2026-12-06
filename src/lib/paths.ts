@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,7 @@ export function getHomeDir(): string {
 /** Honors CLAUDE_CONFIG_DIR the same way Claude Code does. */
 export function getClaudeConfigDir(): string {
   const override = process.env.CLAUDE_CONFIG_DIR;
-  if (override && override.trim()) {
+  if (override?.trim()) {
     return resolveUserPath(override);
   }
   return join(getHomeDir(), ".claude");
@@ -64,20 +64,18 @@ export function findClaudeMd(cwd: string = process.cwd()): string | undefined {
   return undefined;
 }
 
+/**
+ * Directory that holds cc-kit's `package.json` and `packs/`, found from this
+ * module's own location (dist/ when installed, src/lib/ in a checkout). It
+ * does not depend on the package name, so forks and renamed installs work,
+ * and it never falls back to the current working directory.
+ */
 export function getPackageRoot(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   let dir = here;
-  for (let i = 0; i < 8; i++) {
-    const pkgPath = join(dir, "package.json");
-    if (existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: string };
-        if (pkg.name === "cc-kit") {
-          return dir;
-        }
-      } catch {
-        // keep walking
-      }
+  for (let i = 0; i < 4; i++) {
+    if (existsSync(join(dir, "package.json")) && isDirectorySync(join(dir, "packs"))) {
+      return dir;
     }
     const parent = dirname(dir);
     if (parent === dir) {
@@ -85,7 +83,15 @@ export function getPackageRoot(): string {
     }
     dir = parent;
   }
-  return process.cwd();
+  return resolve(here, "..");
+}
+
+function isDirectorySync(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 export function getPacksRoot(): string {

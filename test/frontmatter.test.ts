@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   FrontmatterParseError,
   parseSkillMarkdown,
+  setFrontmatterName,
   validateFrontmatter,
   validateSkillMarkdown,
 } from "../src/lib/frontmatter.js";
@@ -94,5 +95,36 @@ describe("validateSkillMarkdown", () => {
     const { issues, parsed } = validateSkillMarkdown("no frontmatter here");
     expect(parsed).toBeUndefined();
     expect(issues[0]?.code).toBe("missing-frontmatter");
+  });
+});
+
+describe("setFrontmatterName", () => {
+  it("changes only the name and keeps comments, other fields and the body", () => {
+    const source = "---\n# pinned upstream\nname: old-name # inline\ndescription: Keep me.\nlicense: MIT\n---\n\n# Body\n";
+    const updated = setFrontmatterName(source, "new-name");
+    expect(updated).toBe("---\n# pinned upstream\nname: new-name # inline\ndescription: Keep me.\nlicense: MIT\n---\n\n# Body\n");
+  });
+
+  it("adds a missing name and keeps CRLF line endings", () => {
+    const updated = setFrontmatterName("---\r\ndescription: x\r\n---\r\nbody\r\n", "added");
+    expect(updated).toBe("---\r\ndescription: x\r\nname: added\r\n---\r\nbody\r\n");
+  });
+
+  it("returns undefined when there is no usable frontmatter", () => {
+    expect(setFrontmatterName("# no frontmatter\n", "x")).toBeUndefined();
+    expect(setFrontmatterName("---\n- a\n- b\n---\n", "x")).toBeUndefined();
+    expect(setFrontmatterName("---\nname: [unclosed\n---\n", "x")).toBeUndefined();
+  });
+
+  it("leaves the text alone when the name already matches", () => {
+    expect(setFrontmatterName(VALID, "pr-review")).toBe(VALID);
+  });
+});
+
+describe("byte order mark", () => {
+  it("explains a UTF-8 BOM instead of reporting missing frontmatter", () => {
+    const { issues } = validateSkillMarkdown(`\uFEFF${VALID}`, "pr-review");
+    expect(issues).toEqual([expect.objectContaining({ code: "byte-order-mark" })]);
+    expect(issues[0]?.message).toContain("without BOM");
   });
 });
