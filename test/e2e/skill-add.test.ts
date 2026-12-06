@@ -196,7 +196,9 @@ describe("skill add: all or nothing (F2, F6, F17)", () => {
     expect(sb.run(["skill", "add", "./pair"]).status).toBe(0);
     const again = sb.run(["skill", "add", "./pair"]);
     expect(again.status).toBe(1);
-    expect(again.stderr).toContain("2 of these skills already exist in .claude/skills: a, b. Pass --force to replace them.");
+    expect(again.stderr).toContain(
+      `2 of these skills already exist in ${join(".claude", "skills")}: a, b. Pass --force to replace them.`,
+    );
   });
 
   it("removes the temporary clone after success and after every kind of failure", () => {
