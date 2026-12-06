@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-05
+
 ### Changed (breaking)
 
 - Node.js 22 or later is required (`engines.node` is now `>=22`). Node.js 20 is end-of-life.
@@ -16,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Published to npm as `@jecket_ai/cc-kit`, with provenance. The command is still `cc-kit`. npm does not accept the unscoped name `cc-kit` because the unrelated `cckit` package exists.
 - `skill add -y, --yes` to install without the prompt; the review is still printed.
 - Pre-install review listing scripts, executable files, symlinks, `allowed-tools`, and frontmatter `hooks` for each skill.
 - Source formats: `github:owner/repo`, GitHub `/tree/<ref>/<path>` and `/blob/<ref>/<path>` URLs, and `#ref:path`, `#ref:` or `#path` on any git source.
@@ -62,5 +65,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Starter pack under `packs/starter/`: `pr-review`, `commit-message`, `typescript-hygiene`.
 - GitHub Actions CI on Node 20 and 22.
 
-[Unreleased]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/jecketyuan-ux/cc-kit/releases/tag/v0.1.0
+[Unreleased]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jecketyuan-ux/cc-kit/releases/tag/v0.2.0
+[0.1.0]: https://github.com/jecketyuan-ux/cc-kit/tree/d5587da0cb1c458f5cbed9e2d094d16fdf25000d

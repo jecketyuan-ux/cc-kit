@@ -40,7 +40,7 @@ node dist/cli.js --help
 1. Create `packs/starter/<kebab-name>/SKILL.md`.
 2. Frontmatter must include `name` (same as the directory) and `description` (what + when). Follow the [Agent Skills spec](https://agentskills.io/specification): lowercase kebab-case name ≤64 chars, description ≤1024 chars.
 3. Keep the body short. Put long notes in `references/`.
-4. Run `npx cc-kit doctor` and `npm test`.
+4. Run `npm test`, then `node dist/cli.js doctor`.
 
 ## Tests
 
