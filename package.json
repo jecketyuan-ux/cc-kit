@@ -1,6 +1,6 @@
 {
-  "name": "cc-kit",
-  "version": "0.1.0",
+  "name": "@jecket_ai/cc-kit",
+  "version": "0.2.0",
   "description": "Claude Code Kit — bootstrap, install, and validate Claude Code skills, hooks, and CLAUDE.md",
   "type": "module",
   "bin": {
@@ -24,12 +24,19 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run build && npm test"
+    "prepublishOnly": "npm run build && npm test",
+    "lint": "biome lint --error-on-warnings",
+    "test:coverage": "vitest run --coverage --project unit",
+    "test:unit": "vitest run --project unit",
+    "test:e2e": "vitest run --project e2e"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "author": "cc-kit contributors",
   "repository": {
     "type": "git",
@@ -52,9 +59,11 @@
     "yaml": "^2.8.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^22.15.3",
+    "@vitest/coverage-v8": "^5.1.2",
     "tsup": "^8.5.0",
     "typescript": "^5.8.3",
-    "vitest": "^3.1.2"
+    "vitest": "^5.1.2"
   }
 }

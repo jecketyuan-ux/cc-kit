@@ -1,4 +1,4 @@
-import { parse as parseYaml } from "yaml";
+import { isMap, parseDocument, parse as parseYaml } from "yaml";
 import type { FrontmatterIssue, ParsedSkillMarkdown, SkillFrontmatter } from "./types.js";
 
 const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
@@ -30,6 +30,12 @@ export function extractFrontmatterBlock(content: string): {
 }
 
 export function parseSkillMarkdown(content: string): ParsedSkillMarkdown {
+  if (content.charCodeAt(0) === 0xfeff) {
+    throw new FrontmatterParseError(
+      "SKILL.md starts with a byte order mark (BOM); save it as UTF-8 without BOM so the file begins with ---",
+      "byte-order-mark",
+    );
+  }
   const extracted = extractFrontmatterBlock(content);
   if (!extracted) {
     throw new FrontmatterParseError(
@@ -180,4 +186,30 @@ export function validateSkillMarkdown(
     const message = error instanceof Error ? error.message : String(error);
     return { issues: [{ code: "parse-error", message }] };
   }
+}
+
+/**
+ * Return `content` with the frontmatter `name` set to `name`, keeping the rest
+ * of the file as is. Returns undefined when the frontmatter is missing, is not
+ * valid YAML, or is not a mapping, so callers can report the original problem.
+ */
+export function setFrontmatterName(content: string, name: string): string | undefined {
+  const extracted = extractFrontmatterBlock(content);
+  if (!extracted) {
+    return undefined;
+  }
+  const doc = parseDocument(extracted.raw);
+  if (doc.errors.length > 0 || !isMap(doc.contents)) {
+    return undefined;
+  }
+  if (doc.get("name") === name) {
+    return content;
+  }
+  doc.set("name", name);
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  let yaml = doc.toString({ lineWidth: 0 });
+  if (eol === "\r\n") {
+    yaml = yaml.replace(/\r?\n/g, "\r\n");
+  }
+  return `---${eol}${yaml}---${eol}${extracted.body}`;
 }

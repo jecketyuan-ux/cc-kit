@@ -29,8 +29,8 @@ You are working in a repository that was scaffolded with [cc-kit](https://github
 Install curated skills from the cc-kit starter pack:
 
 \`\`\`bash
-npx cc-kit skill add pr-review
-npx cc-kit skill add commit-message
-npx cc-kit skill add typescript-hygiene
+npx @jecket_ai/cc-kit skill add pr-review
+npx @jecket_ai/cc-kit skill add commit-message
+npx @jecket_ai/cc-kit skill add typescript-hygiene
 \`\`\`
 `;

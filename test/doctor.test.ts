@@ -6,6 +6,7 @@ import { runDoctor } from "../src/commands/doctor.js";
 import { initProject } from "../src/commands/init.js";
 import { addSkill, removeSkill } from "../src/commands/skill.js";
 import { getStarterPackDir } from "../src/lib/paths.js";
+import { formatDiagnostic } from "../src/lib/report.js";
 
 function tempProject(): string {
   return mkdtempSync(join(tmpdir(), "cc-kit-doctor-"));
@@ -70,11 +71,11 @@ describe("runDoctor", () => {
 });
 
 describe("skill add/remove", () => {
-  it("installs a starter pack skill into the project and removes it", () => {
+  it("installs a starter pack skill into the project and removes it", async () => {
     const cwd = tempProject();
     initProject({ cwd });
     const source = join(getStarterPackDir(), "pr-review");
-    const added = addSkill(source, { cwd });
+    const added = await addSkill(source, { cwd });
     expect(added.installed[0]?.name).toBe("pr-review");
     expect(runDoctor({ cwd, packs: false }).ok).toBe(true);
 
@@ -83,6 +84,18 @@ describe("skill add/remove", () => {
     expect(runDoctor({ cwd, packs: false }).skills.some((s) => s.name === "pr-review")).toBe(
       false,
     );
+  });
+});
+
+describe("formatDiagnostic", () => {
+  it("shows a path below cwd relative to it, once", () => {
+    const cwd = tempProject();
+    const line = formatDiagnostic(
+      { severity: "info", code: "claude-md-ok", message: "found project memory", path: join(cwd, ".claude", "CLAUDE.md") },
+      cwd,
+    );
+    expect(line).toBe(`• [info] found project memory (${join(".claude", "CLAUDE.md")})`);
+    expect(formatDiagnostic({ severity: "warning", code: "x", message: "no path" }, cwd)).toBe("! [warning] no path");
   });
 });
 
