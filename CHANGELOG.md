@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-16
+
 ### Security
 
 - **Git hooks and aliases.** `skill add` from a git source could move `HEAD` and replace the index of the repository it was started in, when a git hook or alias started it. Git hands such programs variables that point at that repository; cc-kit no longer passes them on.
@@ -101,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Starter pack under `packs/starter/`: `pr-review`, `commit-message`, `typescript-hygiene`.
 - GitHub Actions CI on Node 20 and 22.
 
-[Unreleased]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jecketyuan-ux/cc-kit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/jecketyuan-ux/cc-kit/tree/d5587da0cb1c458f5cbed9e2d094d16fdf25000d
