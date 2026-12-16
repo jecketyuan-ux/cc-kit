@@ -76,6 +76,8 @@ jobs:
       - name: CLI help
         run: node dist/cli.js --help
 
-      - name: Package contents
-        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
-        run: npm pack --dry-run
+      # The way a user gets it: through npm, with the command that npm creates.
+      - name: Install and run the package
+        if: matrix.node == 24
+        shell: bash
+        run: bash .github/smoke-test.sh "$(npm pack --silent)"

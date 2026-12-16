@@ -60,6 +60,21 @@ jobs:
           npm run lint
           npm run typecheck
 
+      - name: Install and run the package
+        run: |
+          npm run build
+          bash .github/smoke-test.sh "$RUNNER_TEMP/$(npm pack --silent --pack-destination "$RUNNER_TEMP")"
+
       # prepublishOnly builds and runs the full test suite again inside npm publish.
       - name: Publish
         run: npm publish --access public
+
+      # A new version can take a few minutes to reach all of the registry.
+      - name: Install and run the published version
+        run: |
+          for attempt in {1..10}; do
+            bash .github/smoke-test.sh "@jecket_ai/cc-kit@${GITHUB_REF_NAME#v}" && exit 0
+            echo "Attempt $attempt failed"
+            sleep 30
+          done
+          exit 1
