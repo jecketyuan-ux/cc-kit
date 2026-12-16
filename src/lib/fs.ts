@@ -12,11 +12,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { getHomeDir } from "./paths.js";
-
-/** Directory names never copied out of a skill source. */
-const SKIPPED_NAMES = new Set([".git", "node_modules"]);
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { getHomeDir, PROJECT_CLAUDE_DIR } from "./paths.js";
+import { printable } from "./text.js";
 
 export function ensureDir(dir: string): void {
   mkdirSync(dir, { recursive: true });
@@ -74,23 +72,16 @@ export function isInside(parent: string, child: string): boolean {
 }
 
 /**
- * Non-hidden child directories of `dir`, sorted. Symlinks that point at a
- * directory count as directories, so linked skills show up in list/doctor.
+ * Child directories of `dir`, sorted. Symlinks that point at a directory count
+ * as directories, and hidden ones are included: Claude Code loads skills from
+ * both.
  */
 export function listSubdirectories(dir: string): string[] {
   if (!isDirectory(dir)) {
     return [];
   }
   return readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => {
-      if (entry.name.startsWith(".")) {
-        return false;
-      }
-      if (entry.isDirectory()) {
-        return true;
-      }
-      return entry.isSymbolicLink() && isDirectory(join(dir, entry.name));
-    })
+    .filter((entry) => entry.isDirectory() || (entry.isSymbolicLink() && isDirectory(join(dir, entry.name))))
     .map((entry) => join(dir, entry.name))
     .sort();
 }
@@ -102,21 +93,53 @@ export class UnsafeSymlinkError extends Error {
   }
 }
 
+/** Left out of every copy without a word: never part of a skill. */
+const SILENTLY_SKIPPED = new Set([".git", ".ds_store"]);
+/** Dependencies, caches and secrets of whoever made the skill. */
+const LEFT_OUT = new Set(["node_modules", "__pycache__", ".venv", ".env"]);
 /**
- * Copy a skill directory without following links out of it.
+ * At the top of a skill these belong to the project around it: its own Claude
+ * settings, and a manifest that makes Claude Code load the skill as a plugin,
+ * whose hooks and MCP servers start without the skill being used.
+ */
+const LEFT_OUT_AT_ROOT = new Set([PROJECT_CLAUDE_DIR, ".claude-plugin"]);
+
+/** The name as a file system that ignores case, trailing dots and invisible characters sees it. */
+function foldName(name: string): string {
+  return name
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+    .replace(/[. ]+$/, "")
+    .toLowerCase();
+}
+
+function isLeftOut(dir: string, entry: string, atRoot: boolean): boolean {
+  const name = foldName(entry);
+  return (
+    LEFT_OUT.has(name) ||
+    (atRoot && LEFT_OUT_AT_ROOT.has(name)) ||
+    (name.startsWith(".env.") && !/\.(?:example|sample|template|dist|defaults)$/.test(name)) ||
+    (name === "settings.local.json" && foldName(basename(dir)) === PROJECT_CLAUDE_DIR) ||
+    existsSync(join(dir, entry, "pyvenv.cfg"))
+  );
+}
+
+/**
+ * Copy a skill directory without following links out of it. Returns the files
+ * and folders that were left out (folders with a trailing `/`).
  *
- * - `.git` and `node_modules` are skipped.
+ * - Dependencies, caches, `.env` files and local Claude settings are left out.
  * - A symlink whose target stays inside the skill is recreated as a relative
  *   link, so it keeps working after the source (for example a temporary git
  *   clone) is deleted. Where symlinks cannot be created (Windows without the
  *   privilege), the target is copied instead.
  * - A symlink that points outside the skill, or at nothing, aborts the copy.
- * - Paths in `exclude` are skipped. A repository that installs its own root
- *   skill must not copy its `.claude/` (install workspace, earlier installed
- *   copies, local settings) into the new copy.
+ * - Paths in `exclude` are left out. A repository that installs its own root
+ *   skill must not copy the install workspace into itself.
  */
-export function copySkillTree(src: string, dest: string, options: { exclude?: string[] } = {}): void {
+export function copySkillTree(src: string, dest: string, options: { exclude?: string[] } = {}): string[] {
   const root = realpathSync(src);
+  const leftOut: string[] = [];
+  const links: { target: string; shown: string }[] = [];
   const active = new Set<string>();
   const excluded = new Set<string>();
   for (const path of options.exclude ?? []) {
@@ -126,13 +149,18 @@ export function copySkillTree(src: string, dest: string, options: { exclude?: st
       // Does not exist, so nothing to skip.
     }
   }
+  const shownPath = (path: string): string => relative(root, path).split(sep).join("/");
 
   const walk = (from: string, to: string): void => {
     active.add(from);
     mkdirSync(to, { recursive: true });
     for (const entry of readdirSync(from, { withFileTypes: true })) {
       const source = join(from, entry.name);
-      if (SKIPPED_NAMES.has(entry.name) || excluded.has(source)) {
+      if (SILENTLY_SKIPPED.has(foldName(entry.name))) {
+        continue;
+      }
+      if (excluded.has(source) || isLeftOut(from, entry.name, from === root)) {
+        leftOut.push(`${shownPath(source)}${entry.isDirectory() ? "/" : ""}`);
         continue;
       }
       const target = join(to, entry.name);
@@ -149,24 +177,24 @@ export function copySkillTree(src: string, dest: string, options: { exclude?: st
   };
 
   const copyLink = (source: string, target: string): void => {
-    const shown = relative(root, source).split(sep).join("/");
+    const shown = printable(shownPath(source));
+    const points = `Symlink "${shown}" (→ ${printable(readlinkSync(source))}) points`;
     let resolved: string;
     try {
       resolved = realpathSync(source);
     } catch {
-      throw new UnsafeSymlinkError(
-        `Symlink "${shown}" (→ ${readlinkSync(source)}) points to a missing file. Fix or remove it in the source.`,
-      );
+      throw new UnsafeSymlinkError(`${points} to a missing file. Fix or remove it in the source.`);
     }
     if (!isInside(root, resolved)) {
       throw new UnsafeSymlinkError(
-        `Symlink "${shown}" (→ ${readlinkSync(source)}) points outside the skill directory. Refusing to install it; replace the link with a copy of the file.`,
+        `${points} outside the skill directory. Refusing to install it; replace the link with a copy of the file.`,
       );
     }
     const linkTarget = relative(dirname(source), resolved) || ".";
     const targetIsDir = isDirectory(resolved);
     try {
       symlinkSync(linkTarget, target, targetIsDir ? "dir" : "file");
+      links.push({ target, shown: shownPath(source) });
     } catch (error) {
       if (process.platform !== "win32" || errorCode(error) !== "EPERM") {
         throw error;
@@ -181,6 +209,12 @@ export function copySkillTree(src: string, dest: string, options: { exclude?: st
   };
 
   walk(root, dest);
+  for (const link of links.filter(({ target }) => !existsSync(target))) {
+    // Points at something that was left out.
+    rmSync(link.target);
+    leftOut.push(link.shown);
+  }
+  return leftOut.sort();
 }
 
 /** Copy `path` to `path.bak` (or `.bak.1`, `.bak.2`, ...) and return the backup path. */
@@ -212,16 +246,17 @@ export function errorMessage(error: unknown): string {
 /**
  * A path as the user should see it: relative to `cwd` when below it, else
  * `~/...` when below the home directory (not on Windows), else absolute.
+ * Control and invisible characters are escaped.
  */
 export function displayPath(path: string, cwd: string = process.cwd()): string {
   const absolute = resolve(path);
   const base = resolve(cwd);
   if (absolute !== base && isInside(base, absolute)) {
-    return relative(base, absolute);
+    return printable(relative(base, absolute));
   }
   const home = getHomeDir();
   if (process.platform !== "win32" && home && absolute !== home && isInside(home, absolute)) {
-    return `~/${relative(home, absolute)}`;
+    return printable(`~/${relative(home, absolute)}`);
   }
-  return absolute;
+  return printable(absolute);
 }

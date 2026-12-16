@@ -1,24 +1,39 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import { runDoctor } from "../src/commands/doctor.js";
+import { describe, expect, it, vi } from "vitest";
+import { printDoctorReport, runDoctor } from "../src/commands/doctor.js";
 import { initProject } from "../src/commands/init.js";
 import { addSkill, removeSkill } from "../src/commands/skill.js";
 import { getStarterPackDir } from "../src/lib/paths.js";
 import { formatDiagnostic } from "../src/lib/report.js";
+import { skillMd, writeFiles } from "./e2e/helpers.js";
 
 function tempProject(): string {
   return mkdtempSync(join(tmpdir(), "cc-kit-doctor-"));
 }
 
 describe("runDoctor", () => {
-  it("warns on an empty project and still passes (no broken skills)", () => {
+  it("does not warn about optional parts that a project does not use (F35)", () => {
+    const empty = runDoctor({ cwd: tempProject(), packs: false });
+    expect(empty.ok).toBe(true);
+    expect(empty.diagnostics.map(({ severity, code }) => `${severity} ${code}`)).toEqual([
+      "info missing-claude-dir",
+      "info missing-claude-md",
+      "info missing-settings",
+      "info no-project-skills",
+    ]);
+
     const cwd = tempProject();
-    const report = runDoctor({ cwd, packs: false });
-    expect(report.ok).toBe(true);
-    expect(report.diagnostics.some((d) => d.code === "missing-claude-dir")).toBe(true);
-    expect(report.diagnostics.some((d) => d.code === "missing-claude-md")).toBe(true);
+    writeFiles(cwd, { "AGENTS.md": "# Rules\n", ".claude/settings.json": '{ "permissions": { "allow": ["Read"] } }' });
+    expect(runDoctor({ cwd, packs: false }).diagnostics.map(({ severity, code }) => `${severity} ${code}`)).toEqual([
+      "info agents-md-ok",
+      "info no-project-skills",
+    ]);
+  });
+
+  it("fails for a folder that does not exist (F35)", () => {
+    expect(() => runDoctor({ cwd: join(tempProject(), "typo"), packs: false })).toThrow(/typo" is not a folder/);
   });
 
   it("passes after init", () => {
@@ -29,21 +44,37 @@ describe("runDoctor", () => {
     expect(report.skills.some((s) => s.name === "hello-cc-kit" && s.valid)).toBe(true);
   });
 
-  it("fails when a skill is missing description", () => {
+  it("warns about a skill that breaks the spec but loads, and fails for one whose fields are ignored (F27)", () => {
     const cwd = tempProject();
-    initProject({ cwd });
-    const brokenDir = join(cwd, ".claude", "skills", "broken-skill");
-    mkdirSync(brokenDir, { recursive: true });
-    writeFileSync(
-      join(brokenDir, "SKILL.md"),
-      "---\nname: broken-skill\n---\n\n# No description\n",
-      "utf8",
-    );
+    writeFiles(cwd, { ".claude/skills/terse/SKILL.md": "---\nname: terse\n---\n\n# No description\n" });
+    const warned = runDoctor({ cwd, packs: false });
+    expect(warned.ok).toBe(true);
+    expect(warned.skills).toMatchObject([{ name: "terse", valid: true }]);
+    expect(warned.diagnostics.filter((d) => d.severity === "warning").map((d) => d.code)).toEqual(["missing-description"]);
+    expect(warned.diagnostics.some((d) => d.code === "skill-ok")).toBe(false);
 
-    const report = runDoctor({ cwd, packs: false });
-    expect(report.ok).toBe(false);
-    expect(report.diagnostics.some((d) => d.code === "missing-description")).toBe(true);
-    expect(report.skills.some((s) => s.name === "broken-skill" && !s.valid)).toBe(true);
+    writeFiles(cwd, { ".claude/skills/broken/SKILL.md": '---\nname: broken\ndescription: "unclosed\n---\n\n# Text\n' });
+    const failed = runDoctor({ cwd, packs: false });
+    expect(failed.ok).toBe(false);
+    expect(failed.diagnostics.filter((d) => d.severity === "error").map((d) => d.code)).toEqual(["invalid-yaml"]);
+    expect(failed.skills.some((s) => s.name === "broken" && !s.valid)).toBe(true);
+  });
+
+  it("sums up skills as ok, with warnings, and broken", () => {
+    const cwd = tempProject();
+    writeFiles(cwd, {
+      ".claude/skills/fine/SKILL.md": skillMd("fine", "fine"),
+      ".claude/skills/terse/SKILL.md": skillMd("terse", undefined),
+      ".claude/skills/synced/SKILL.md": skillMd("synced", "fine otherwise"),
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    printDoctorReport(runDoctor({ cwd, packs: false }));
+    const lines = log.mock.calls.map(([line]) => line);
+    log.mockRestore();
+    expect(lines).toContain("Checked 3 skill(s): 1 ok, 1 with warnings, 1 broken.");
+    expect(lines).toContain(
+      "Claude Code loads a skill in spite of warnings about its SKILL.md; they are deviations from the Agent Skills spec.",
+    );
   });
 
   it("fails on invalid hooks JSON shape", () => {

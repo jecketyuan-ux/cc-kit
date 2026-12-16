@@ -1,7 +1,8 @@
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -14,6 +15,19 @@ export interface RunResult {
   stderr: string;
   /** stdout and stderr together, for assertions that do not care which. */
   output: string;
+}
+
+/** Makes a process take stdin for a terminal. Like one, and unlike a pipe, it then does not keep the process alive while paused. */
+const TERMINAL_PRELOAD = `data:text/javascript,${encodeURIComponent(
+  'process.stdin.isTTY = true; process.stdin.on("pause", () => process.stdin.unref());',
+)}`;
+
+/** A CLI that is still running. */
+export interface RunningCli {
+  child: ChildProcessWithoutNullStreams;
+  /** Resolves once the output contains `text`. */
+  shows(text: string): Promise<void>;
+  exited: Promise<RunResult>;
 }
 
 /**
@@ -87,21 +101,33 @@ export class Sandbox {
   }
 
   /** Like `run`, but returns while the CLI is still running. */
-  runAsync(args: string[], options: { cwd?: string } = {}): Promise<RunResult> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [CLI, ...args], {
-        cwd: options.cwd ?? this.project,
-        env: this.env,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
-      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
-      child.stdin.end();
+  runAsync(args: string[]): Promise<RunResult> {
+    const { child, exited } = this.start(args);
+    child.stdin.end();
+    return exited;
+  }
+
+  /** Start the CLI and leave stdin open. With `terminal` it asks its questions there. */
+  start(args: string[], { terminal = false } = {}): RunningCli {
+    const preload = terminal ? ["--import", TERMINAL_PRELOAD] : [];
+    const child = spawn(process.execPath, [...preload, CLI, ...args], { cwd: this.project, env: this.env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    const exited = new Promise<RunResult>((resolve, reject) => {
       child.on("error", reject);
       child.on("close", (status) => resolve({ status, stdout, stderr, output: `${stdout}${stderr}` }));
     });
+    const shows = async (text: string): Promise<void> => {
+      while (!`${stdout}${stderr}`.includes(text)) {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(`cc-kit ended without "${text}":\n${stdout}${stderr}`);
+        }
+        await delay(20);
+      }
+    };
+    return { child, shows, exited };
   }
 
   git(args: string[], cwd: string): string {

@@ -39,12 +39,6 @@ export function validateHooksShape(hooks: unknown, settingsPath?: string): Diagn
   const at = settingsPath ?? "settings.json";
 
   if (hooks == null) {
-    diagnostics.push({
-      severity: "warning",
-      code: "missing-hooks",
-      message: "settings.json has no `hooks` key",
-      path: at,
-    });
     return diagnostics;
   }
 
@@ -58,18 +52,7 @@ export function validateHooksShape(hooks: unknown, settingsPath?: string): Diagn
     return diagnostics;
   }
 
-  const events = Object.entries(hooks as Record<string, unknown>);
-  if (events.length === 0) {
-    diagnostics.push({
-      severity: "warning",
-      code: "empty-hooks",
-      message: "`hooks` is an empty object",
-      path: at,
-    });
-    return diagnostics;
-  }
-
-  for (const [eventName, groups] of events) {
+  for (const [eventName, groups] of Object.entries(hooks)) {
     const eventPath = `${at}#hooks.${eventName}`;
     if (!KNOWN_EVENTS.has(eventName)) {
       diagnostics.push({

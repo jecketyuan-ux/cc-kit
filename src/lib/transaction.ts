@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   cpSync,
@@ -12,15 +13,31 @@ import {
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureDir, errorCode, errorMessage, pathExists, removeDirectory } from "./fs.js";
+import { displayPath, ensureDir, errorCode, errorMessage, pathExists, removeDirectory } from "./fs.js";
+import { isProcessAlive } from "./process.js";
 
-/** Name of the scratch directory kept next to `skills/` while installing. */
+/**
+ * Name of the scratch directory kept next to `skills/` while installing. It
+ * holds the lock and a folder per install, whose name says what it is:
+ *
+ * - `tx-…`: in progress, or interrupted. Its backups may be the only copies.
+ * - `done-…`: every skill is in place; only waits to be deleted.
+ * - `kept-…`: previous versions that recovery left for the user to look at.
+ */
 export const WORKSPACE_DIRNAME = ".cc-kit";
 const LOCK_FILENAME = "lock";
 const IGNORE_FILENAME = ".gitignore";
-const STALE_LOCK_MS = 60 * 60 * 1000;
+/**
+ * For half-copied skills inside `skills/`. Claude Code loads skills from hidden
+ * folders, but not from ones with two spaces in a row in their name.
+ */
+export const TEMPORARY_PREFIX = `${WORKSPACE_DIRNAME}  `;
+/** For a lock from another computer, where there is no way to tell whether its owner still runs. */
+const FOREIGN_LOCK_MS = 60 * 60 * 1000;
+/** For a lock without an owner in it. Writing that takes no time, so its process died halfway. */
+const INCOMPLETE_LOCK_MS = 10_000;
 const LOCK_WAIT_MS = 15_000;
 const LOCK_POLL_MS = 100;
 const WINDOWS_RETRY_DELAYS_MS = [20, 50, 100, 200, 400, 800, 1600];
@@ -53,6 +70,8 @@ export interface BeginInstallOptions {
   lockTimeoutMs?: number;
   /** Called once when the lock is busy and waiting starts. */
   onWait?: (lockPath: string) => void;
+  /** Stops waiting and rejects. */
+  signal?: AbortSignal;
   /** Replaces the rename used to move skills into place (tests). */
   move?: MoveFn;
 }
@@ -67,7 +86,7 @@ export async function beginInstall(skillsDir: string, options: BeginInstallOptio
   const move = options.move ?? moveSync;
   const workspace = join(dirname(skillsDir), WORKSPACE_DIRNAME);
   const lockPath = join(workspace, LOCK_FILENAME);
-  await acquireLock(workspace, lockPath, options);
+  const lock = await acquireLock(workspace, lockPath, options);
 
   let txDir: string;
   const notices: string[] = [];
@@ -81,7 +100,7 @@ export async function beginInstall(skillsDir: string, options: BeginInstallOptio
     ensureDir(join(txDir, "staging"));
     ensureDir(join(txDir, "backup"));
   } catch (error) {
-    releaseWorkspace(workspace, lockPath);
+    releaseWorkspace(workspace, lockPath, lock);
     throw error;
   }
 
@@ -118,7 +137,7 @@ export async function beginInstall(skillsDir: string, options: BeginInstallOptio
         for (const record of applied.reverse()) {
           try {
             if (record.installed) {
-              removeDirectory(record.item.dest);
+              move(record.item.dest, record.item.staged);
             }
             if (record.backup) {
               move(record.backup, record.item.dest);
@@ -135,55 +154,66 @@ export async function beginInstall(skillsDir: string, options: BeginInstallOptio
         }
         throw error;
       }
+      // From here on the backups are no longer needed, also if this process is killed.
+      const done = join(workspace, basename(txDir).replace(/^tx-/, "done-"));
+      try {
+        move(txDir, done);
+        txDir = done;
+      } catch {
+        // Then a kill before `dispose` leaves a `tx-…` folder, and recovery keeps the backups.
+      }
     },
     dispose() {
       if (disposed) {
         return;
       }
       disposed = true;
-      try {
-        if (!keepTxDir) {
+      if (!keepTxDir) {
+        try {
           removeDirectory(txDir);
+        } catch {
+          // The next install removes it.
         }
-      } finally {
-        releaseWorkspace(workspace, lockPath);
       }
+      releaseWorkspace(workspace, lockPath, lock);
     },
   };
 }
 
-async function acquireLock(workspace: string, lockPath: string, options: BeginInstallOptions): Promise<void> {
+/** Wait for the lock and take it. Returns what was written to the lock file. */
+async function acquireLock(workspace: string, lockPath: string, options: BeginInstallOptions): Promise<string> {
   const timeoutMs = options.lockTimeoutMs ?? LOCK_WAIT_MS;
   const deadline = Date.now() + timeoutMs;
+  const content = JSON.stringify({ pid: process.pid, host: hostname(), started: new Date().toISOString() });
+  const pause = (ms: number): Promise<void> => delay(ms, undefined, { signal: options.signal });
   let waiting = false;
   let vanished = 0;
-  let staleRemoved = 0;
   for (;;) {
     try {
       ensureDir(workspace);
       const fd = openSync(lockPath, "wx");
       try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname(), started: new Date().toISOString() }));
+        writeSync(fd, content);
       } catch (error) {
         closeSync(fd);
         removeDirectory(lockPath);
         throw error;
       }
       closeSync(fd);
-      return;
+      return content;
     } catch (error) {
       const code = errorCode(error);
-      // A finishing install removed the empty workspace between mkdir and open.
-      if (code === "ENOENT" && ++vanished < 20) {
+      // A finishing install is just removing the lock and the empty workspace.
+      if ((code === "ENOENT" || isFileInUse(error)) && ++vanished < 20) {
+        await pause(code === "ENOENT" ? 0 : LOCK_POLL_MS);
         continue;
       }
       if (code !== "EEXIST") {
         throw error;
       }
     }
-    if (staleRemoved < 3 && isStaleLock(lockPath)) {
-      staleRemoved += 1;
-      removeDirectory(lockPath);
+    const stale = readStaleLock(lockPath);
+    if (stale !== undefined && removeStaleLock(lockPath, stale)) {
       continue;
     }
     if (Date.now() >= deadline) {
@@ -195,32 +225,61 @@ async function acquireLock(workspace: string, lockPath: string, options: BeginIn
       waiting = true;
       options.onWait?.(lockPath);
     }
-    await delay(LOCK_POLL_MS);
+    await pause(LOCK_POLL_MS);
   }
 }
 
-function isStaleLock(lockPath: string): boolean {
+/** The content of the lock file if its owner is gone, else undefined. */
+function readStaleLock(lockPath: string): string | undefined {
+  let content = "";
+  let maxAge = FOREIGN_LOCK_MS;
   try {
-    const info = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown; host?: unknown };
+    content = readFileSync(lockPath, "utf8");
+    const info = JSON.parse(content) as { pid?: unknown; host?: unknown; started?: unknown };
     if (info.host === hostname() && typeof info.pid === "number") {
-      return !isProcessAlive(info.pid);
+      // Process IDs repeat, above all in a restarted container: this process may have the one of the owner.
+      const startedBeforeUs = Date.parse(String(info.started)) < Date.now() - process.uptime() * 1000;
+      const isGone = info.pid === process.pid ? startedBeforeUs : !isProcessAlive(info.pid);
+      return isGone ? content : undefined;
     }
-  } catch {
-    // Unreadable or half-written lock: fall through to the age check.
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      maxAge = INCOMPLETE_LOCK_MS;
+    }
   }
   try {
-    return Date.now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS;
+    return Date.now() - statSync(lockPath).mtimeMs > maxAge ? content : undefined;
   } catch {
-    return true;
+    return undefined; // Released in the meantime.
   }
 }
 
-function isProcessAlive(pid: number): boolean {
+/**
+ * Remove a lock whose owner is gone, and return whether this call did it. When
+ * several processes find the same stale lock, a slow one could delete the new
+ * lock of a fast one. So whoever removes it first creates a claim file named
+ * after the content of the stale lock, which only one process can do, and then
+ * checks that this lock is still there.
+ */
+export function removeStaleLock(lockPath: string, content: string, onClaimed?: () => void): boolean {
+  const claim = `${lockPath}-${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
   try {
-    process.kill(pid, 0);
-    return true;
+    closeSync(openSync(claim, "wx"));
   } catch (error) {
-    return errorCode(error) === "EPERM";
+    if (errorCode(error) === "EEXIST" || errorCode(error) === "ENOENT" || isFileInUse(error)) {
+      return false; // Another process is at it, or has finished and cleaned up.
+    }
+    throw error;
+  }
+  try {
+    onClaimed?.();
+    if (readStaleLock(lockPath) !== content) {
+      return false;
+    }
+    removeDirectory(lockPath);
+    return true;
+  } finally {
+    removeDirectory(claim);
   }
 }
 
@@ -229,9 +288,12 @@ function isProcessAlive(pid: number): boolean {
  * else is in it; never touch the lock path again after releasing it, since
  * another install may own it by then.
  */
-function releaseWorkspace(workspace: string, lockPath: string): void {
+function releaseWorkspace(workspace: string, lockPath: string, lock: string): void {
   let onlyOurs = false;
   try {
+    if (readFileSync(lockPath, "utf8") !== lock) {
+      return; // Taken over, for example from another computer that shares this folder.
+    }
     onlyOurs = readdirSync(workspace).every((name) => name === IGNORE_FILENAME || name === LOCK_FILENAME);
   } catch {
     // Unreadable: just release the lock.
@@ -257,71 +319,123 @@ function releaseWorkspace(workspace: string, lockPath: string): void {
   }
 }
 
-/**
- * A run that was killed between "move the old skill aside" and "move the new
- * one in" leaves the old skill in `tx-*\/backup/`. Put such skills back, then
- * delete the leftover transaction directories.
- */
+/** Put right what an interrupted run left behind. Only call it while holding the lock. */
 function recoverInterrupted(workspace: string, skillsDir: string): string[] {
   const notices: string[] = [];
-  for (const entry of readdirSync(workspace, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("tx-")) {
-      continue;
+  for (const name of readdirSync(workspace)) {
+    if (name.startsWith("tx-")) {
+      notices.push(...recoverTransaction(join(workspace, name), skillsDir));
+    } else if (name.startsWith("done-") || name.startsWith(`${LOCK_FILENAME}-`)) {
+      removeDirectory(join(workspace, name));
     }
-    const txDir = join(workspace, entry.name);
-    const backupDir = join(txDir, "backup");
-    let restoredAll = true;
-    if (pathExists(backupDir)) {
-      for (const name of readdirSync(backupDir)) {
-        const dest = join(skillsDir, name);
-        if (pathExists(dest)) {
-          continue;
-        }
-        try {
-          ensureDir(skillsDir);
-          moveSync(join(backupDir, name), dest);
-          notices.push(`restored ${dest} from an interrupted install`);
-        } catch (error) {
-          restoredAll = false;
-          notices.push(`could not restore ${dest} from ${join(backupDir, name)}: ${errorMessage(error)}`);
-        }
-      }
-    }
-    if (restoredAll) {
-      removeDirectory(txDir);
+  }
+  for (const name of pathExists(skillsDir) ? readdirSync(skillsDir) : []) {
+    if (name.startsWith(TEMPORARY_PREFIX)) {
+      removeDirectory(join(skillsDir, name));
     }
   }
   return notices;
 }
 
 /**
- * Rename with the retries Windows needs when antivirus or indexers hold a
- * handle, and a copy fallback when `from` and `to` are on different devices.
+ * A run that was killed while replacing skills leaves the previous versions in
+ * `backup/`. Put back the ones whose place is empty. Where a skill is in place,
+ * it may be the new version, or something the user has put there since: then
+ * keep the previous version too, and say where it is.
  */
-export function moveSync(from: string, to: string): void {
+function recoverTransaction(txDir: string, skillsDir: string): string[] {
+  const backupDir = join(txDir, "backup");
+  const notices: string[] = [];
+  const replaced: string[] = [];
+  let failed = false;
+  for (const name of pathExists(backupDir) ? readdirSync(backupDir) : []) {
+    const dest = join(skillsDir, name);
+    if (name.startsWith(TEMPORARY_PREFIX)) {
+      removeDirectory(join(backupDir, name));
+      continue;
+    }
+    if (pathExists(dest)) {
+      replaced.push(name);
+      continue;
+    }
+    try {
+      ensureDir(skillsDir);
+      moveSync(join(backupDir, name), dest);
+      notices.push(`restored ${displayPath(dest)} from an interrupted install`);
+    } catch (error) {
+      failed = true;
+      notices.push(`could not restore ${displayPath(dest)} from ${displayPath(join(backupDir, name))}: ${errorMessage(error)}`);
+    }
+  }
+  if (failed) {
+    return notices; // The next run tries again.
+  }
+  if (replaced.length === 0) {
+    removeDirectory(txDir);
+    return notices;
+  }
+  const kept = join(dirname(txDir), basename(txDir).replace(/^tx-/, "kept-"));
+  moveSync(txDir, kept);
+  notices.push(
+    `an earlier install was interrupted while replacing ${replaced.join(", ")}. The previous version is kept in ${displayPath(join(kept, "backup"))}; delete that folder when you no longer need it.`,
+  );
+  return notices;
+}
+
+/**
+ * Move a file or folder, also to another device, where it has to be copied.
+ * Either way `to` appears in one step and `from` disappears in one step, so an
+ * interruption never leaves half a skill in either place.
+ */
+export function moveSync(from: string, to: string, rename: typeof renameSync = renameSync): void {
+  try {
+    renameWithRetries(from, to, rename);
+    return;
+  } catch (error) {
+    if (errorCode(error) !== "EXDEV") {
+      throw error;
+    }
+  }
+  const copy = temporarySibling(to);
+  try {
+    cpSync(from, copy, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+    renameWithRetries(copy, to, rename);
+  } catch (error) {
+    removeDirectory(copy);
+    throw error;
+  }
+  const remains = temporarySibling(from);
+  renameWithRetries(from, remains, rename);
+  try {
+    removeDirectory(remains);
+  } catch {
+    // The next install removes it.
+  }
+}
+
+function temporarySibling(path: string): string {
+  return join(dirname(path), `${TEMPORARY_PREFIX}${randomUUID().slice(0, 8)}`);
+}
+
+/**
+ * Windows reports a lack of permission for a file that is being deleted, or
+ * that a virus scanner or an indexer has open. Both are over in a moment.
+ */
+function isFileInUse(error: unknown): boolean {
+  return process.platform === "win32" && ["EPERM", "EBUSY", "EACCES"].includes(errorCode(error) ?? "");
+}
+
+function renameWithRetries(from: string, to: string, rename: typeof renameSync): void {
   for (let attempt = 0; ; attempt++) {
     try {
-      renameSync(from, to);
+      rename(from, to);
       return;
     } catch (error) {
-      const code = errorCode(error);
-      if (code === "EXDEV") {
-        try {
-          cpSync(from, to, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-        } catch (copyError) {
-          removeDirectory(to);
-          throw copyError;
-        }
-        removeDirectory(from);
-        return;
+      const pause = WINDOWS_RETRY_DELAYS_MS[attempt];
+      if (!isFileInUse(error) || pause === undefined) {
+        throw error;
       }
-      const retryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
-      const delay = WINDOWS_RETRY_DELAYS_MS[attempt];
-      if (process.platform === "win32" && retryable && delay !== undefined) {
-        sleepSync(delay);
-        continue;
-      }
-      throw error;
+      sleepSync(pause);
     }
   }
 }

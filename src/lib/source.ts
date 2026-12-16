@@ -1,10 +1,13 @@
 import { realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { type FoundSkills, findSkillsInTree } from "./discover.js";
 import { isDirectory, isFile, isInside, pathExists, removeDirectory } from "./fs.js";
-import { assertSafeRef, cloneGitSource, GitError } from "./git.js";
+import { assertSafeRef, type ClonedRepo, cloneGitSource, GitError } from "./git.js";
 import { resolveUserPath, SKILL_FILENAME } from "./paths.js";
-import { findPackSkill, findSkillsInTree, listPackSkills } from "./skills.js";
+import { findPackSkill, listPackSkills } from "./skills.js";
+import { redactCredentials } from "./text.js";
 
+/** `input` is the argument as given, without credentials. */
 export type SkillSource =
   | { kind: "local"; input: string; path: string }
   | { kind: "pack"; input: string; name: string; path: string }
@@ -12,6 +15,8 @@ export type SkillSource =
       kind: "git";
       input: string;
       url: string;
+      /** `url` without credentials, for messages. */
+      displayUrl: string;
       ref?: string;
       subpath?: string;
       /** Last path segment of the URL without `.git`. */
@@ -38,8 +43,9 @@ const SOURCE_FORMS =
  *
  * Git sources take an optional `#ref:path`, `#ref:` or `#path` suffix.
  */
-export function parseSkillSource(input: string, cwd: string = process.cwd()): SkillSource {
-  const source = input.trim();
+export function parseSkillSource(argument: string, cwd: string = process.cwd()): SkillSource {
+  const source = argument.trim();
+  const input = redactCredentials(argument);
   if (!source) {
     throw new Error("Skill source must not be empty");
   }
@@ -151,7 +157,7 @@ function parseGithubWebUrl(base: string): { url: string; ref?: string; subpath?:
   const [kind, ref, ...path] = segments;
   if ((kind !== "tree" && kind !== "blob") || !ref) {
     throw new Error(
-      `Unsupported GitHub URL "${base}". Use https://github.com/owner/repo or https://github.com/owner/repo/tree/<ref>/<path>.`,
+      `Unsupported GitHub URL "${redactCredentials(base)}". Use https://github.com/owner/repo or https://github.com/owner/repo/tree/<ref>/<path>.`,
     );
   }
   return { url, ref, subpath: path.join("/") || undefined };
@@ -188,6 +194,7 @@ function gitSource(
     kind: "git",
     input,
     url,
+    displayUrl: redactCredentials(url),
     ref: ref || undefined,
     subpath: normalizeSubpath(subpath, input),
     repoName: repoNameFromUrl(url),
@@ -219,8 +226,7 @@ function repoNameFromUrl(url: string): string {
 
 export interface MaterializedSource {
   source: SkillSource;
-  /** Directories that contain a SKILL.md, in install order. */
-  skillDirs: string[];
+  found: FoundSkills;
   /** Resolved root of the temporary checkout (git sources only). */
   checkoutRoot?: string;
   /** Checked-out commit (git sources only). */
@@ -229,15 +235,24 @@ export interface MaterializedSource {
   cleanup(): void;
 }
 
+export interface MaterializeOptions {
+  signal?: AbortSignal;
+  /** Skills folder that is installed into; it is never a source. */
+  skillsDir?: string;
+}
+
 /** Fetch the source if needed and find the skill directories in it. */
-export function materializeSource(source: SkillSource): MaterializedSource {
+export async function materializeSource(
+  source: SkillSource,
+  { signal, skillsDir }: MaterializeOptions = {},
+): Promise<MaterializedSource> {
   if (source.kind !== "git") {
-    return { source, skillDirs: findSkillsInTree(source.path), cleanup: () => {} };
+    return { source, found: findSkillsInTree(source.path, { exclude: skillsDir }), cleanup: () => {} };
   }
 
-  let repo: ReturnType<typeof cloneGitSource>;
+  let repo: ClonedRepo;
   try {
-    repo = cloneGitSource(source);
+    repo = await cloneGitSource(source, { signal });
   } catch (error) {
     if (error instanceof GitError && source.ref && /^https?:\/\/(?:www\.)?github\.com\/[^#]*\/(?:tree|blob)\//i.test(source.input)) {
       throw new GitError(
@@ -261,20 +276,14 @@ export function materializeSource(source: SkillSource): MaterializedSource {
     if (source.subpath) {
       const candidate = join(checkoutRoot, source.subpath);
       if (!pathExists(candidate)) {
-        throw new Error(`Path "${source.subpath}" does not exist in ${source.url}${at}`);
+        throw new Error(`Path "${source.subpath}" does not exist in ${source.displayUrl}${at}`);
       }
       root = realpathSync(candidate);
       if (!isInside(checkoutRoot, root)) {
-        throw new Error(`Path "${source.subpath}" in ${source.url} resolves outside the repository`);
+        throw new Error(`Path "${source.subpath}" in ${source.displayUrl} resolves outside the repository`);
       }
     }
-    const skillDirs = findSkillsInTree(root);
-    for (const dir of skillDirs) {
-      if (!isInside(checkoutRoot, realpathSync(dir))) {
-        throw new Error(`Skill directory "${dir}" in ${source.url} is a link that resolves outside the repository`);
-      }
-    }
-    return { source, skillDirs, checkoutRoot, commit: repo.commit, cleanup };
+    return { source, found: findSkillsInTree(root, { checkoutRoot }), checkoutRoot, commit: repo.commit, cleanup };
   } catch (error) {
     cleanup();
     throw error;

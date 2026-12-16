@@ -7,7 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] — 2026-12-05
+## [0.2.1] — 2026-12-16
+
+### Security
+
+- **Git hooks and aliases.** `skill add` from a git source could move `HEAD` and replace the index of the repository it was started in, when a git hook or alias started it. Git hands such programs variables that point at that repository; cc-kit no longer passes them on.
+- **A forged review.** Terminal control characters in a skill could hide or replace lines of the review that you confirm before an install. Control and invisible characters are now printed as escapes such as `\x1b`, in all output.
+- **An incomplete review.** These were missing and are now listed in full, with the skills that act without being asked first:
+  - commands that Claude Code runs while it loads a skill: `` !`command` `` and ```` ```! ```` blocks
+  - the end of commands longer than 120 characters, and scripts after the tenth
+  - the URL of an `http` hook that also has a `command`, and the other fields of a hook
+  - programs, bytecode and archives, hidden files, and frontmatter that cannot be parsed
+- **Credentials.** A password or token in a source URL was printed. It is now shown as `***`, also in errors.
+- **Files that do not belong to a skill.** An install copied `.env` files, virtual environments, `__pycache__` and local Claude settings. These are now left out and named in the output, and so are the folders `.claude/` and `.claude-plugin/` at the top of a skill. With a plugin manifest there, Claude Code loads a personal skill as a plugin and starts its hooks and MCP servers without the skill being used. The review did not show them.
+- `SECURITY.md` says how to report a vulnerability and what counts as one.
+
+### Changed
+
+- `skill add` installs what it can, instead of nothing, when some skills of a source cannot be installed, and lists the others with the reason. **A script that relied on all or nothing** should look for `skipped` in the output or in the result of `addSkill()`. A name that is already installed still stops the whole install unless `--force` is set.
+- A local skill with one of the things that the review now lists, such as a command that runs while it loads, needs confirmation like one with scripts. **Where there is no terminal, such as in CI,** pass `--yes`.
+- Breaking a rule of the Agent Skills spec, such as a `name` that differs from the folder or a long `description`, is a warning and no longer stops an install, because Claude Code loads the skill anyway. `doctor` exits with `1` for a skill that Claude Code does not load, frontmatter whose fields it ignores, and broken hooks or settings.
+- Skills are found up to 6 folders deep, also in `.claude/skills/` and other hidden folders. Before, it was 2 folders, and no hidden ones. Dependencies and test folders are skipped. Two skills with the same name no longer stop an install: one in a plain folder goes before one in `.claude/`, and that before copies for other agents.
+- `init` writes no `CLAUDE.md` when the instructions of a project are in `AGENTS.md`, because Claude Code would then stop reading `AGENTS.md`. A `CLAUDE.md` that imports `AGENTS.md`, or is a link to it, is kept as it is, also with `--force`. **If you ran `init` with an earlier version in such a project,** delete the placeholder that it wrote to `.claude/CLAUDE.md`.
+- `doctor` reports a part that a project does not use, such as hooks, as information instead of a warning. It accepts `AGENTS.md` as project instructions, and finds instructions in the folders above.
+- `init` writes a single example hook, for `SessionStart`. The one for `PostToolUse` is gone, because Claude never saw its output. **If you ran `init` with an earlier version,** delete the hooks that print `[cc-kit] Session started…` and `[cc-kit] File changed…` from `.claude/settings.json`; `init --force` adds the new one but does not remove them.
+- `skill list` and `doctor` also check hidden folders in the skills directory, because Claude Code loads skills from them.
+- Library: `addSkill()` returns `skipped`, and `initProject()` returns `notices`. `SkillInfo.valid` is `true` for a skill that only has warnings. `SkillScan` has the new fields `bytes`, `inlineCommands`, `unreadable`, `binaries`, `hidden` and `large`; programs such as `.exe` and `.so` files are in `binaries`, no longer in `scripts`. Issues from `validateSkillMarkdown()` and `validateFrontmatter()` have a `severity`. `validateHooksShape()` reports nothing for missing or empty `hooks`.
+
+### Fixed
+
+- `skill add` waited forever for a git server that had stopped answering. It now gives up after 120 seconds without progress.
+- `skill add` ignored SIGTERM while it waited for git or for your answer, and Ctrl-C too while it waited for another install. Both now end it at once, along with git and the programs that git started.
+- Two installs that found the lock of a dead process at the same time could both go ahead, or fail. Two kinds of left-over locks blocked the next installs: one without content, for an hour; and one whose process ID the new process happened to have, as in a restarted container, until someone deleted it.
+- An install that was killed while it replaced a skill could leave half a skill behind if the skills folder is on another disk than `.claude/`, and the next install then deleted the complete copy. A skill now appears and disappears in one step, and the next install restores it or says where the previous version is kept.
+- One `SKILL.md` that could not be read ended `skill list` and `doctor` with an error. It is now reported like any other problem.
+- `doctor` did not know the hook events `PreSkillShellCommand` and `Interrupt`.
+- `doctor -C` passed for a folder that does not exist.
+- `skill remove` refused names that break the naming rules of the spec.
+
+## [0.2.0] — 2026-12-15
 
 ### Changed (breaking)
 
@@ -65,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Starter pack under `packs/starter/`: `pr-review`, `commit-message`, `typescript-hygiene`.
 - GitHub Actions CI on Node 20 and 22.
 
-[Unreleased]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jecketyuan-ux/cc-kit/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jecketyuan-ux/cc-kit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/jecketyuan-ux/cc-kit/tree/d5587da0cb1c458f5cbed9e2d094d16fdf25000d

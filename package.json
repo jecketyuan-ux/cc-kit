@@ -1,6 +1,6 @@
 {
   "name": "@jecket_ai/cc-kit",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Claude Code Kit — bootstrap, install, and validate Claude Code skills, hooks, and CLAUDE.md",
   "type": "module",
   "bin": {

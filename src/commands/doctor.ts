@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { parseSettingsJson, SettingsParseError, validateHooksShape } from "../lib/hooks.js";
 import { join } from "node:path";
-import { findClaudeMd, getPacksRoot, getProjectClaudeDir, getProjectSettingsPath } from "../lib/paths.js";
+import { displayPath, errorMessage, isDirectory } from "../lib/fs.js";
+import { parseSettingsJson, validateHooksShape } from "../lib/hooks.js";
+import { findInstructions, isAgentsMd } from "../lib/instructions.js";
+import { getPacksRoot, getProjectClaudeDir, getProjectSettingsPath } from "../lib/paths.js";
 import { countBySeverity, formatDiagnostic, hasErrors } from "../lib/report.js";
 import {
   listPackSkills,
@@ -22,61 +24,43 @@ export interface DoctorReport {
   ok: boolean;
 }
 
+/** Check a project. A part that it does not use is only an `info`: everything in `.claude/` is optional. */
 export function runDoctor(options: DoctorOptions = {}): DoctorReport {
   const cwd = options.cwd ?? process.cwd();
+  if (!isDirectory(cwd)) {
+    throw new Error(`"${displayPath(cwd)}" is not a folder`);
+  }
   const diagnostics: Diagnostic[] = [];
   const skills: SkillInfo[] = [];
+  const info = (code: string, message: string, path?: string): void => {
+    diagnostics.push({ severity: "info", code, message, path });
+  };
 
   const claudeDir = getProjectClaudeDir(cwd);
   if (!existsSync(claudeDir)) {
-    diagnostics.push({
-      severity: "warning",
-      code: "missing-claude-dir",
-      message: "no .claude/ directory — run `cc-kit init` to scaffold one",
-      path: claudeDir,
-    });
+    info("missing-claude-dir", "no .claude/ directory; `cc-kit init` creates one", claudeDir);
   }
 
-  const claudeMd = findClaudeMd(cwd);
-  if (!claudeMd) {
-    diagnostics.push({
-      severity: "warning",
-      code: "missing-claude-md",
-      message: "no CLAUDE.md found at ./CLAUDE.md or ./.claude/CLAUDE.md",
-    });
+  const instructions = findInstructions(cwd);
+  if (instructions === undefined) {
+    info("missing-claude-md", "no CLAUDE.md or AGENTS.md with instructions for this project");
   } else {
-    diagnostics.push({
-      severity: "info",
-      code: "claude-md-ok",
-      message: "found project memory",
-      path: claudeMd,
-    });
+    const code = isAgentsMd(instructions) ? "agents-md-ok" : "claude-md-ok";
+    info(code, "found project instructions", instructions);
   }
 
   const settingsPath = getProjectSettingsPath(cwd);
   if (!existsSync(settingsPath)) {
-    diagnostics.push({
-      severity: "warning",
-      code: "missing-settings",
-      message: "no .claude/settings.json — hooks will not run for this project",
-      path: settingsPath,
-    });
+    info("missing-settings", "no .claude/settings.json", settingsPath);
   } else {
     try {
-      const text = readFileSync(settingsPath, "utf8");
-      const { document } = parseSettingsJson(text);
+      const { document } = parseSettingsJson(readFileSync(settingsPath, "utf8"));
       diagnostics.push(...validateHooksShape(document.hooks, settingsPath));
     } catch (error) {
-      const message =
-        error instanceof SettingsParseError
-          ? error.message
-          : error instanceof Error
-            ? error.message
-            : String(error);
       diagnostics.push({
         severity: "error",
         code: "invalid-settings-json",
-        message,
+        message: errorMessage(error),
         path: settingsPath,
       });
     }
@@ -85,21 +69,12 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
   const projectSkills = listProjectSkills(cwd);
   skills.push(...projectSkills);
   if (projectSkills.length === 0) {
-    diagnostics.push({
-      severity: "warning",
-      code: "no-project-skills",
-      message: "no project skills in .claude/skills/",
-    });
+    info("no-project-skills", "no project skills in .claude/skills/");
   }
   for (const skill of projectSkills) {
     diagnostics.push(...skill.diagnostics);
-    if (skill.valid) {
-      diagnostics.push({
-        severity: "info",
-        code: "skill-ok",
-        message: `skill "${skill.name}" looks valid`,
-        path: skill.skillFile,
-      });
+    if (skill.diagnostics.length === 0) {
+      info("skill-ok", `skill "${skill.name}" looks valid`, skill.skillFile);
     }
   }
 
@@ -107,21 +82,12 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
     const personal = listPersonalSkills();
     skills.push(...personal);
     if (personal.length === 0) {
-      diagnostics.push({
-        severity: "info",
-        code: "no-personal-skills",
-        message: "no personal skills in ~/.claude/skills/",
-      });
+      info("no-personal-skills", "no personal skills in ~/.claude/skills/");
     }
     for (const skill of personal) {
       diagnostics.push(...skill.diagnostics);
-      if (skill.valid) {
-        diagnostics.push({
-          severity: "info",
-          code: "skill-ok",
-          message: `personal skill "${skill.name}" looks valid`,
-          path: skill.skillFile,
-        });
+      if (skill.diagnostics.length === 0) {
+        info("skill-ok", `personal skill "${skill.name}" looks valid`, skill.skillFile);
       }
     }
   }
@@ -141,13 +107,8 @@ export function runDoctor(options: DoctorOptions = {}): DoctorReport {
       skills.push(...packs);
       for (const skill of packs) {
         diagnostics.push(...skill.diagnostics);
-        if (skill.valid) {
-          diagnostics.push({
-            severity: "info",
-            code: "pack-skill-ok",
-            message: `pack skill "${skill.name}" looks valid`,
-            path: skill.skillFile,
-          });
+        if (skill.diagnostics.length === 0) {
+          info("pack-skill-ok", `pack skill "${skill.name}" looks valid`, skill.skillFile);
         }
       }
     }
@@ -172,14 +133,17 @@ export function printDoctorReport(report: DoctorReport): void {
   }
 
   const counts = countBySeverity(report.diagnostics);
-  const skillErrors = report.skills.filter((s) => !s.valid).length;
+  const broken = report.skills.filter((skill) => !skill.valid).length;
+  const ok = report.skills.filter((skill) => skill.diagnostics.length === 0).length;
+  const warned = report.skills.length - ok - broken;
   console.log("");
-  console.log(
-    `Checked ${report.skills.length} skill(s): ${report.skills.length - skillErrors} ok, ${skillErrors} broken.`,
-  );
-  console.log(
-    `${counts.error} error(s), ${counts.warning} warning(s).`,
-  );
+  console.log(`Checked ${report.skills.length} skill(s): ${ok} ok, ${warned} with warnings, ${broken} broken.`);
+  console.log(`${counts.error} error(s), ${counts.warning} warning(s).`);
+  if (warned > 0) {
+    console.log(
+      "Claude Code loads a skill in spite of warnings about its SKILL.md; they are deviations from the Agent Skills spec.",
+    );
+  }
 
   if (!report.ok) {
     console.log("Doctor failed. Fix broken skills (and hook/settings errors) and re-run.");

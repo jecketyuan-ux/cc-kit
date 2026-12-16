@@ -1,25 +1,37 @@
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import { NAME_PATTERN, parseSkillMarkdown, setFrontmatterName } from "../lib/frontmatter.js";
-import { copySkillTree, displayPath, pathExists, removeDirectory, UnsafeSymlinkError } from "../lib/fs.js";
+import { NAME_PATTERN, readFrontmatter, setFrontmatterName } from "../lib/frontmatter.js";
+import {
+  copySkillTree,
+  displayPath,
+  errorCode,
+  errorMessage,
+  pathExists,
+  removeDirectory,
+  UnsafeSymlinkError,
+} from "../lib/fs.js";
 import { getPersonalSkillsDir, getProjectSkillsDir, SKILL_FILENAME } from "../lib/paths.js";
 import {
   describeOrigin,
-  hasFindings,
+  describeSkipped,
   type InstallOrigin,
   type InstallReview,
   type SkillReview,
-  scanSkill,
+  type SkippedSkill,
 } from "../lib/review.js";
-import { type MaterializedSource, materializeSource, parseSkillSource } from "../lib/source.js";
+import { hasFindings, scanSkill } from "../lib/scan.js";
 import {
+  isLoadableName,
   listPackSkills,
   listPersonalSkills,
   listProjectSkills,
   readSkill,
   skillDestination,
 } from "../lib/skills.js";
+import { type MaterializedSource, materializeSource, parseSkillSource } from "../lib/source.js";
+import { oneLine, printable, printableJson } from "../lib/text.js";
 import { beginInstall, type PlannedInstall } from "../lib/transaction.js";
+import type { SkillInfo } from "../lib/types.js";
 
 export interface SkillListOptions {
   cwd?: string;
@@ -42,7 +54,7 @@ export function listSkills(options: SkillListOptions = {}): void {
   ];
 
   if (options.json) {
-    console.log(JSON.stringify(rows, null, 2));
+    console.log(printableJson(rows));
     return;
   }
 
@@ -72,11 +84,12 @@ function printSkillSection(title: string, skills: ReturnType<typeof listProjectS
     console.log("");
     return;
   }
-  const width = Math.max(...skills.map((s) => s.name.length), 8);
+  const width = Math.max(...skills.map((skill) => printable(skill.name).length), 8);
   for (const skill of skills) {
     const flag = skill.valid ? " " : "!";
-    const desc = skill.description ?? "(missing description)";
-    console.log(` ${flag} ${skill.name.padEnd(width)}  ${desc}`);
+    const problem = skill.diagnostics.find((diagnostic) => diagnostic.severity === "error")?.message;
+    const description = skill.description ?? `(${problem ?? "missing description"})`;
+    console.log(` ${flag} ${printable(skill.name).padEnd(width)}  ${oneLine(description)}`);
   }
   console.log("");
 }
@@ -106,6 +119,8 @@ export interface SkillAddOptions {
 export interface SkillAddResult {
   installed: { name: string; dest: string; replaced: boolean }[];
   origin: InstallOrigin;
+  /** Skills of the source that were not installed, and why. */
+  skipped: SkippedSkill[];
   /** Things the user should know, such as skills restored from an interrupted install. */
   notices: string[];
 }
@@ -133,74 +148,81 @@ export class InstallCancelledError extends Error {
 }
 
 /**
- * Install one or more skills. The source is copied into a staging area,
- * validated and reviewed there, and only then moved into place, so a failed
- * or cancelled install leaves existing skills untouched.
+ * Install one or more skills. The source is copied into a staging area and
+ * reviewed there, and only then moved into place, so a failed or cancelled
+ * install leaves existing skills untouched. A skill that Claude Code would not
+ * load, or that links to files outside itself, is skipped; the others are
+ * installed.
  */
 export async function addSkill(source: string, options: SkillAddOptions = {}): Promise<SkillAddResult> {
   const cwd = options.cwd ?? process.cwd();
   const force = Boolean(options.force);
-  if (options.name !== undefined) {
-    assertSkillName(options.name);
+  if (options.name !== undefined && !NAME_PATTERN.test(options.name)) {
+    throw new Error(
+      `Invalid skill name "${printable(options.name)}". Use lowercase letters, numbers, and single hyphens.`,
+    );
   }
   throwIfAborted(options.signal);
 
+  const skillsDir = options.global ? getPersonalSkillsDir() : getProjectSkillsDir(cwd);
   const spec = parseSkillSource(source, cwd);
   if (spec.kind === "git") {
-    options.onProgress?.(`Fetching ${spec.url}${spec.ref ? ` at ${spec.ref}` : ""}…`);
+    options.onProgress?.(printable(`Fetching ${spec.displayUrl}${spec.ref ? ` at ${spec.ref}` : ""}…`));
   }
-  const materialized = materializeSource(spec);
+  const materialized = await orInterrupted(materializeSource(spec, { signal: options.signal, skillsDir }), options.signal);
   try {
     const origin = originOf(materialized);
-    const candidates = planInstallNames(materialized, options.name);
-    const skillsDir = options.global ? getPersonalSkillsDir() : getProjectSkillsDir(cwd);
+    const { candidates, skipped } = planInstallNames(materialized, options.name);
     if (!force) {
       assertNoConflicts(candidates, skillsDir);
     }
 
-    const tx = await beginInstall(skillsDir, {
-      onWait: () => options.onProgress?.("Waiting for another cc-kit install into this directory to finish…"),
-    });
+    const onWait = (): void =>
+      options.onProgress?.("Waiting for another cc-kit install into this directory to finish…");
+    const tx = await orInterrupted(beginInstall(skillsDir, { signal: options.signal, onWait }), options.signal);
     try {
       const planned: PlannedInstall[] = [];
       const reviews: SkillReview[] = [];
-      const invalid: InvalidSkill[] = [];
+      const infos: SkillInfo[] = [];
       for (const candidate of candidates) {
         const staged = join(tx.stagingDir, candidate.name);
+        const dest = join(skillsDir, candidate.name);
+        let leftOut: string[];
         try {
-          // Never copy the destination's own Claude config (workspace, installed skills, local settings).
-          copySkillTree(candidate.dir, staged, { exclude: [dirname(skillsDir)] });
+          // Never copy the folder that holds the staging area.
+          leftOut = copySkillTree(candidate.dir, staged, { exclude: [dirname(skillsDir)] });
         } catch (error) {
-          if (!(error instanceof UnsafeSymlinkError)) {
+          if (!(error instanceof UnsafeSymlinkError) && errorCode(error) !== "EACCES") {
             throw error;
           }
-          invalid.push({ ...candidate, details: `  - ${error.message}` });
+          skipped.push(skip(candidate, materialized, printable(errorMessage(error))));
           continue;
         }
         if (options.name !== undefined) {
           rewriteName(staged, candidate.name);
         }
-        const problem = checkStagedSkill(staged, candidate.name, Boolean(options.global));
-        if (problem) {
-          invalid.push({ ...candidate, ...problem });
-          continue;
-        }
-        const dest = join(skillsDir, candidate.name);
         planned.push({ name: candidate.name, staged, dest });
-        reviews.push({ name: candidate.name, dest, replaces: pathExists(dest), ...scanSkill(staged) });
+        reviews.push({ name: candidate.name, dest, replaces: pathExists(dest), leftOut, ...scanSkill(staged) });
+        const info = readSkill(staged, options.global ? "personal" : "project");
+        if (info) {
+          infos.push(info);
+        }
       }
-      if (invalid.length > 0) {
-        throw new Error(describeInvalid(invalid, candidates, materialized));
+      if (planned.length === 0) {
+        throw new Error(describeNothingToInstall(skipped, spec.input));
       }
 
-      const review: InstallReview = { origin, skills: reviews };
-      if (origin.kind === "git" || reviews.some(hasFindings)) {
+      const needsReview = origin.kind === "git" || reviews.some(hasFindings);
+      if (needsReview) {
+        const review: InstallReview = { origin, skills: reviews, skipped };
         options.onReview?.(review);
         if (!options.yes) {
           if (!options.confirm) {
             throw new ConfirmationRequiredError(review);
           }
-          if (!(await options.confirm(review))) {
+          const accepted = await options.confirm(review);
+          throwIfAborted(options.signal);
+          if (!accepted) {
             throw new InstallCancelledError("Cancelled; nothing was installed.");
           }
         }
@@ -214,7 +236,12 @@ export async function addSkill(source: string, options: SkillAddOptions = {}): P
       return {
         installed: reviews.map((item) => ({ name: item.name, dest: item.dest, replaced: item.replaces })),
         origin,
-        notices: tx.notices,
+        skipped,
+        notices: [
+          ...tx.notices,
+          ...(needsReview ? [] : describeLeftOut(reviews)),
+          ...describeDeviations(infos, Boolean(options.global)),
+        ],
       };
     } finally {
       tx.dispose();
@@ -230,13 +257,23 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
+/** Wait for a step that `signal` can stop, and report that as an interrupt, whatever error the step gives. */
+async function orInterrupted<T>(step: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  try {
+    return await step;
+  } catch (error) {
+    throwIfAborted(signal);
+    throw error;
+  }
+}
+
 function originOf(materialized: MaterializedSource): InstallOrigin {
   const { source } = materialized;
   if (source.kind === "git") {
     return {
       kind: "git",
       input: source.input,
-      url: source.url,
+      url: source.displayUrl,
       ref: source.ref,
       subpath: source.subpath,
       commit: materialized.commit,
@@ -245,29 +282,54 @@ function originOf(materialized: MaterializedSource): InstallOrigin {
   return { kind: source.kind, input: source.input, path: source.path };
 }
 
-function planInstallNames(materialized: MaterializedSource, override?: string): { dir: string; name: string }[] {
-  const { skillDirs, source } = materialized;
-  if (skillDirs.length === 0) {
-    throw new Error(`No SKILL.md found in "${source.input}"`);
-  }
-  if (override !== undefined && skillDirs.length > 1) {
+interface Candidate {
+  dir: string;
+  name: string;
+}
+
+/** Decide under which name each skill is installed, and which ones cannot be. */
+function planInstallNames(
+  materialized: MaterializedSource,
+  override?: string,
+): { candidates: Candidate[]; skipped: SkippedSkill[] } {
+  const { found, source } = materialized;
+  if (found.dirs.length === 0) {
     throw new Error(
-      `--name needs a single skill, but "${source.input}" contains ${skillDirs.length} (${skillDirs.map((dir) => basename(dir)).join(", ")}). Point at one of them, e.g. owner/repo#path/to/skill.`,
+      `No SKILL.md found in "${source.input}". cc-kit looks 6 folders deep and skips dependencies and test folders; a path to the skill, such as owner/repo#path/to/skill, reaches any folder.`,
     );
   }
-  const seen = new Map<string, string>();
-  return skillDirs.map((dir) => {
-    const name = override ?? defaultInstallName(dir, materialized);
-    assertSkillName(name, override === undefined);
-    const previous = seen.get(name);
-    if (previous !== undefined) {
-      throw new Error(
-        `"${source.input}" contains two skills named "${name}" (${previous} and ${dir}). Install them one at a time with a path, e.g. owner/repo#path/to/skill.`,
+  if (override !== undefined && found.dirs.length > 1) {
+    throw new Error(
+      `--name needs a single skill, but "${source.input}" contains ${found.dirs.length} (${listNames(found.dirs.map((dir) => basename(dir)))}). Point at one of them, e.g. owner/repo#path/to/skill.`,
+    );
+  }
+  const candidates: Candidate[] = [];
+  const skipped: SkippedSkill[] = [];
+  for (const dir of found.dirs) {
+    const candidate = { dir, name: override ?? defaultInstallName(dir, materialized) };
+    if (isLoadableName(candidate.name)) {
+      candidates.push(candidate);
+    } else {
+      const command = suggestCommand(dir, materialized);
+      skipped.push(
+        skip(
+          candidate,
+          materialized,
+          `Claude Code does not load a skill from a folder with this name. Install it under another one: ${command}`,
+        ),
       );
     }
-    seen.set(name, dir);
-    return { dir, name };
-  });
+  }
+  for (const { dir, usedInstead: other } of found.duplicates) {
+    const usedInstead = pathInSource(other, materialized);
+    const reason = `${usedInstead} has the same name and is used instead. To add this one too: ${suggestCommand(dir, materialized)}`;
+    skipped.push({ ...skip({ dir, name: basename(dir) }, materialized, reason), usedInstead });
+  }
+  return { candidates, skipped };
+}
+
+function skip({ dir, name }: Candidate, materialized: MaterializedSource, reason: string): SkippedSkill {
+  return { name, path: pathInSource(dir, materialized), reason };
 }
 
 /**
@@ -284,21 +346,18 @@ function defaultInstallName(dir: string, materialized: MaterializedSource): stri
   if (fromFrontmatter && NAME_PATTERN.test(fromFrontmatter)) {
     return fromFrontmatter;
   }
-  if (NAME_PATTERN.test(source.repoName)) {
+  if (isPathSegment(source.repoName) && isLoadableName(source.repoName)) {
     return source.repoName;
   }
   throw new Error(
-    `Cannot name the skill at the root of ${source.url}: its SKILL.md has no valid \`name\` and "${source.repoName}" is not a valid skill name. Pass --name <name>.`,
+    `Cannot name the skill at the root of ${source.displayUrl}: its SKILL.md has no valid \`name\` and "${printable(source.repoName)}" cannot be used as a folder name. Pass --name <name>.`,
   );
 }
 
 function readFrontmatterName(dir: string): string | undefined {
-  try {
-    const { frontmatter } = parseSkillMarkdown(readFileSync(join(dir, SKILL_FILENAME), "utf8"));
-    return typeof frontmatter.name === "string" ? frontmatter.name.trim() : undefined;
-  } catch {
-    return undefined;
-  }
+  const { readings } = readFrontmatter(readFileSync(join(dir, SKILL_FILENAME), "utf8"));
+  const name = readings[0]?.frontmatter.name;
+  return typeof name === "string" ? name.trim() : undefined;
 }
 
 function rewriteName(stagedDir: string, name: string): void {
@@ -310,17 +369,6 @@ function rewriteName(stagedDir: string, name: string): void {
   }
 }
 
-interface Candidate {
-  dir: string;
-  name: string;
-}
-
-interface InvalidSkill extends Candidate {
-  /** One `  - problem` line per problem. */
-  details: string;
-  hint?: string;
-}
-
 function assertNoConflicts(candidates: Candidate[], skillsDir: string): void {
   const existing = candidates.filter((candidate) => pathExists(join(skillsDir, candidate.name)));
   const [first] = existing;
@@ -329,82 +377,84 @@ function assertNoConflicts(candidates: Candidate[], skillsDir: string): void {
   }
   if (existing.length === 1) {
     throw new Error(
-      `Skill "${first.name}" already exists at ${displayPath(join(skillsDir, first.name))}. Pass --force to replace it.`,
+      `Skill "${printable(first.name)}" already exists at ${displayPath(join(skillsDir, first.name))}. Pass --force to replace it.`,
     );
   }
   throw new Error(
-    `${existing.length} of these skills already exist in ${displayPath(skillsDir)}: ${existing.map((c) => c.name).join(", ")}. Pass --force to replace them.`,
+    `${existing.length} of these skills already exist in ${displayPath(skillsDir)}: ${existing.map((candidate) => printable(candidate.name)).join(", ")}. Pass --force to replace them.`,
   );
 }
 
-function checkStagedSkill(stagedDir: string, name: string, global: boolean): Omit<InvalidSkill, keyof Candidate> | undefined {
-  const skill = readSkill(stagedDir, global ? "personal" : "project");
-  if (!skill) {
-    return { details: `  - no ${SKILL_FILENAME} found` };
+function describeNothingToInstall(skipped: SkippedSkill[], input: string): string {
+  const [first] = skipped;
+  if (first && skipped.length === 1) {
+    return `Cannot install "${printable(first.name)}" from "${input}": ${first.reason}`;
   }
-  if (skill.valid) {
-    return undefined;
-  }
-  const details = skill.diagnostics.map((d) => `  - ${d.message}`).join("\n");
-  if (!skill.diagnostics.some((d) => d.code === "name-mismatch")) {
-    return { details };
-  }
-  const declared = readFrontmatterName(stagedDir);
-  const hint =
-    declared && NAME_PATTERN.test(declared)
-      ? `Pass --name ${declared} to install it under its declared name, or --name ${name} to keep "${name}" and rewrite the frontmatter.`
-      : `Pass --name ${name} to rewrite the frontmatter name.`;
-  return { details, hint };
+  const lines = describeSkipped(skipped).map((line) => `  ${line}`);
+  return [`None of the ${skipped.length} skills in "${input}" can be installed:`, ...lines].join("\n");
 }
 
-function describeInvalid(invalid: InvalidSkill[], candidates: Candidate[], materialized: MaterializedSource): string {
-  const [first] = invalid;
-  if (candidates.length === 1 && first) {
-    return `Refusing to install invalid skill "${first.name}":\n${first.details}${first.hint ? `\n${first.hint}` : ""}`;
-  }
-  const lines = [
-    `${invalid.length} of ${candidates.length} skills in "${materialized.source.input}" ${invalid.length === 1 ? "is" : "are"} invalid, so nothing was installed:`,
-  ];
-  for (const item of invalid) {
-    lines.push(`  ${item.name} (${sourceRelativePath(item.dir, materialized)}):`);
-    lines.push(...item.details.split("\n").map((line) => `  ${line}`));
-  }
-  const valid = candidates.find((candidate) => !invalid.some((item) => item.dir === candidate.dir));
-  if (valid) {
-    lines.push(`To install the others, add them one at a time, e.g. cc-kit skill add ${suggestSource(valid.dir, materialized)}`);
-  }
-  return lines.join("\n");
+function describeLeftOut(reviews: SkillReview[]): string[] {
+  return reviews
+    .filter(({ leftOut = [] }) => leftOut.length > 0)
+    .map(({ name, leftOut = [] }) => `${printable(name)}: left out ${listNames(leftOut)}`);
 }
 
-/** Where a skill sits inside its source: repository path for git, display path for local. */
-function sourceRelativePath(dir: string, materialized: MaterializedSource): string {
-  if (materialized.checkoutRoot) {
-    return relative(materialized.checkoutRoot, realpathSync(dir)).split(sep).join("/") || ".";
+/** Breaking the spec does not stop an install, because Claude Code loads the skill anyway. Say so once. */
+function describeDeviations(skills: SkillInfo[], global: boolean): string[] {
+  const messages = ({ name, diagnostics }: SkillInfo): string =>
+    `${printable(name)}: ${diagnostics.map((diagnostic) => diagnostic.message).join("; ")}`;
+  const notices = skills.filter((skill) => !skill.valid).map(messages);
+  const deviating = skills.filter((skill) => skill.valid && skill.diagnostics.length > 0);
+  if (skills.length === 1) {
+    return [...notices, ...deviating.map((skill) => `${messages(skill)}. Claude Code loads the skill anyway.`)];
   }
-  return displayPath(dir);
+  if (deviating.length > 0) {
+    notices.push(
+      `${deviating.length} of ${skills.length} skills break a rule of the Agent Skills spec. Claude Code loads them anyway; cc-kit doctor${global ? " --global" : ""} lists the details.`,
+    );
+  }
+  return notices;
 }
 
-/** A `skill add` argument that installs just `dir` from the same source. */
-function suggestSource(dir: string, materialized: MaterializedSource): string {
+function listNames(names: string[]): string {
+  const shown = names.slice(0, 10).map(printable).join(", ");
+  return names.length > 10 ? `${shown}, … ${names.length - 10} more` : shown;
+}
+
+/** Where a skill sits inside its source, separated by `/`. */
+function pathInSource(dir: string, { source, checkoutRoot }: MaterializedSource): string {
+  const path =
+    source.kind === "git" ? relative(checkoutRoot ?? "", realpathSync(dir)) : relative(source.path, dir);
+  return printable(path.split(sep).join("/")) || ".";
+}
+
+/** The command that installs just `dir` from the same source, under a name to be chosen. */
+function suggestCommand(dir: string, materialized: MaterializedSource): string {
   const { source } = materialized;
+  let argument: string;
   if (source.kind === "git") {
     const github = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/i.exec(source.url);
-    const base = github ? `${github[1]}/${github[2]}` : source.url;
-    return `${base}#${source.ref ? `${source.ref}:` : ""}${sourceRelativePath(dir, materialized)}`;
+    const base = github ? `${github[1]}/${github[2]}` : source.displayUrl;
+    argument = `${base}#${source.ref ? `${source.ref}:` : ""}${pathInSource(dir, materialized)}`;
+  } else {
+    const shown = displayPath(dir);
+    argument = isAbsolute(shown) || shown.startsWith("~") ? shown : `./${shown}`;
   }
-  const shown = displayPath(dir);
-  const path = isAbsolute(shown) || shown.startsWith("~") ? shown : `./${shown}`;
-  return /\s/.test(path) ? `"${path}"` : path;
+  return `cc-kit skill add ${/\s/.test(argument) ? `"${argument}"` : argument} --name <name>`;
 }
 
 export function printAddResult(result: SkillAddResult, global: boolean): void {
   const scope = global ? "personal" : "project";
   for (const notice of result.notices) {
-    console.log(`! ${notice}`);
+    console.log(`! ${printable(notice)}`);
   }
   for (const item of result.installed) {
     const replaced = item.replaced ? " (replaced the previous version)" : "";
-    console.log(`✓ installed ${item.name} → ${displayPath(item.dest)} [${scope}]${replaced}`);
+    console.log(`✓ installed ${printable(item.name)} → ${displayPath(item.dest)} [${scope}]${replaced}`);
+  }
+  for (const line of describeSkipped(result.skipped)) {
+    console.log(`• skipped ${line}`);
   }
   console.log(`  from ${describeOrigin(result.origin)}`);
 }
@@ -415,22 +465,22 @@ export interface SkillRemoveOptions {
 }
 
 export function removeSkill(name: string, options: SkillRemoveOptions = {}): string {
-  assertSkillName(name);
+  if (!isPathSegment(name)) {
+    throw new Error(`Invalid skill name "${printable(name)}": pass the name of a folder in the skills directory`);
+  }
   const dest = skillDestination(name, options);
   if (!existsSync(dest)) {
     const scope = options.global ? "~/.claude/skills/" : ".claude/skills/";
-    throw new Error(`Skill "${name}" not found in ${scope}`);
+    throw new Error(`Skill "${printable(name)}" not found in ${scope}`);
   }
   if (!existsSync(join(dest, SKILL_FILENAME))) {
-    throw new Error(`${dest} does not look like a skill directory (missing SKILL.md)`);
+    throw new Error(`${displayPath(dest)} does not look like a skill directory (missing SKILL.md)`);
   }
   removeDirectory(dest);
   return dest;
 }
 
-function assertSkillName(name: string, derived = false): void {
-  if (!NAME_PATTERN.test(name)) {
-    const hint = derived ? " Pass --name <name> to install it under a valid name." : "";
-    throw new Error(`Invalid skill name "${name}". Use lowercase letters, numbers, and single hyphens.${hint}`);
-  }
+/** True for a plain file name: not empty, not `.` or `..`, and without a separator. */
+function isPathSegment(name: string): boolean {
+  return name !== "" && name !== "." && name !== ".." && !name.includes("/") && basename(name) === name;
 }

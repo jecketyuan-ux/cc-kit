@@ -26,14 +26,19 @@ node dist/cli.js --help
 | --- | --- |
 | `src/cli.ts` | Commander entry |
 | `src/commands/` | `init`, `skill`, `doctor` |
-| `src/lib/` | Frontmatter, hooks shape, paths, skill discovery |
-| `src/lib/source.ts`, `git.ts` | Resolving `skill add` sources; cloning and SHA pinning |
-| `src/lib/transaction.ts` | Staging, locking, atomic moves, and rollback for installs |
-| `src/lib/review.ts` | The pre-install review (scripts, executables, hooks, allowed-tools) |
+| `src/lib/` | Frontmatter, hooks shape, paths, installed skills |
+| `src/lib/source.ts`, `git.ts`, `process.ts` | Resolving `skill add` sources; cloning, SHA pinning, and stopping git |
+| `src/lib/discover.ts` | Finding the skills in a source |
+| `src/lib/transaction.ts` | Staging, locking, atomic moves, rollback, and recovery for installs |
+| `src/lib/scan.ts`, `review.ts` | What a skill runs or allows; the review printed before an install |
+| `src/lib/instructions.ts` | Which `CLAUDE.md` or `AGENTS.md` Claude Code reads |
+| `src/lib/text.ts` | Escaping text from others, and hiding credentials |
 | `src/templates/` | Files written by `init` |
 | `packs/starter/` | Curated skills installable via `skill add` |
 | `test/` | Vitest unit tests |
+| `test/fixtures/` | What one version of Claude Code did with unusual names and frontmatter |
 | `test/e2e/` | End-to-end tests that run the built CLI in a sandbox |
+| `.github/smoke-test.sh` | Installs a package with npm and runs its commands |
 
 ## Adding or changing a skill in the starter pack
 
@@ -55,6 +60,8 @@ npm run typecheck
 
 End-to-end tests give every test its own project directory, `HOME`, `TMPDIR`, and git configuration. `https://github.com/<owner>/<repo>` is rewritten to local fixture repositories, so the tests never use the network. Add an end-to-end test for any change to what a command does on disk. Unit tests should use a temp directory, not the repo checkout.
 
+The files in `test/fixtures/` are measured, not generated. They let the tests compare cc-kit's rules with Claude Code without running it. When you change one, name the version you measured.
+
 ## Pull requests
 
 - Branch from `main`.
@@ -65,8 +72,12 @@ End-to-end tests give every test its own project directory, `HOME`, `TMPDIR`, an
 
 ## Release notes (maintainers)
 
-1. Bump `version` in `package.json` and `src/version.ts`.
-2. Move the `Unreleased` notes in `CHANGELOG.md` under the new version.
-3. After merging to `main`, push a `vX.Y.Z` tag. `.github/workflows/release.yml` checks that the tag matches both version fields, runs lint, types, and tests, and publishes to npm with provenance.
+1. Bump `version` in `package.json`, `package-lock.json`, and `src/version.ts`.
+2. Move the `Unreleased` notes in `CHANGELOG.md` under the new version, with the date, and update the links at the end of the file.
+3. After merging to `main`, push a `vX.Y.Z` tag. `.github/workflows/release.yml` checks that the tag matches the version, runs lint and types, installs the package and runs it, runs the tests, and publishes to npm with provenance. Then it installs the published version and runs that.
+
+If only the last step fails, the version is already on npm and cannot be replaced. Fix the problem and release the next patch version.
+
+`SECURITY.md` sends reports to GitHub's private form. One-time setup by a repository admin: Settings → Advanced Security → Private vulnerability reporting → Enable.
 
 Publishing uses npm trusted publishing (OIDC), so the repository holds no npm token. One-time setup by a package owner on npmjs.com: package → Settings → Trusted publishing → GitHub Actions, with this repository and the workflow file `release.yml`. For extra protection, add a GitHub environment with required reviewers to the publish job and enter the same environment name on npmjs.com.
