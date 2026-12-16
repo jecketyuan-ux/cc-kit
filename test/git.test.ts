@@ -9,8 +9,6 @@ import { cloneGitSource } from "../src/lib/git.js";
 import { isProcessAlive } from "../src/lib/process.js";
 
 const isWindows = process.platform === "win32";
-/** These tests wait for real processes, which can take a while on a busy CI machine. */
-const SLOW = 30_000;
 
 let root: string;
 let tmp: string;
@@ -67,9 +65,9 @@ describe("cloneGitSource", () => {
       }
       server.close();
     }
-  }, SLOW);
+  });
 
-  describe.skipIf(isWindows)("with a scripted git", { timeout: SLOW }, () => {
+  describe.skipIf(isWindows)("with a scripted git", () => {
     it("waits as long as git reports progress, and leaves progress out of the error", async () => {
       fakeGit(`
 if [ "$1" = clone ]; then

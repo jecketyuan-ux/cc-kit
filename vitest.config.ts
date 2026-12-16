@@ -9,6 +9,8 @@ export default defineConfig({
           include: ["test/**/*.test.ts"],
           exclude: ["test/e2e/**"],
           environment: "node",
+          // Most tests write files, and one Windows machine in CI needed 50 times as long for that.
+          testTimeout: 30_000,
         },
       },
       {

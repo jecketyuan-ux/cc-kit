@@ -339,12 +339,11 @@ describe("skill add: concurrency and recovery", () => {
     mkdirSync(dirname(lock), { recursive: true });
 
     writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname() }));
-    const pending = sb.runAsync(["skill", "add", "./s"]);
-    await new Promise((resolve) => setTimeout(resolve, 800));
+    const { shows, exited: pending } = sb.start(["skill", "add", "./s"]);
+    await shows("Waiting for another cc-kit install");
     rmSync(lock);
     const waited = await pending;
     expect(waited.status, waited.output).toBe(0);
-    expect(waited.stderr).toContain("Waiting for another cc-kit install");
 
     const exited = spawnSync(process.execPath, ["-e", ""]).pid;
     mkdirSync(dirname(lock), { recursive: true });
