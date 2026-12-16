@@ -21,10 +21,9 @@ function repoWithWorktree(sb: Sandbox): { main: string; worktree: string } {
 function installHook(repo: string, name: string, source: string): void {
   const hook = join(repo, ".git", "hooks", name);
   const posix = (path: string): string => path.replace(/\\/g, "/");
-  // Git for Windows would take `owner/repo#sha:` for a list of paths and convert it.
   writeFileSync(
     hook,
-    `#!/bin/sh\nexport MSYS_NO_PATHCONV=1\n"${posix(process.execPath)}" "${posix(CLI)}" skill add "${source}" --yes > "$TMPDIR/hook.log" 2>&1\necho "exit $?" >> "$TMPDIR/hook.log"\n`,
+    `#!/bin/sh\n"${posix(process.execPath)}" "${posix(CLI)}" skill add "${source}" --yes > "$TMPDIR/hook.log" 2>&1\necho "exit $?" >> "$TMPDIR/hook.log"\n`,
   );
   chmodSync(hook, 0o755);
 }

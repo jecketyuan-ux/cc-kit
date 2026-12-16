@@ -47,7 +47,8 @@ describe("cloneGitSource", () => {
 
   it("gives up when the server never sends anything", async () => {
     const sockets: Socket[] = [];
-    const server = createServer((socket) => sockets.push(socket));
+    // Windows resets the connection when git is killed.
+    const server = createServer((socket) => sockets.push(socket.on("error", () => {})));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
