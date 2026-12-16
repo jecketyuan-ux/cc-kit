@@ -69,10 +69,10 @@ jobs:
       - name: Publish
         run: npm publish --access public
 
-      # A new version can take a few minutes to reach all of the registry.
+      # npm can take a while to list a new version. 0.2.0 took 6 minutes; this waits for 15.
       - name: Install and run the published version
         run: |
-          for attempt in {1..10}; do
+          for attempt in {1..30}; do
             bash .github/smoke-test.sh "@jecket_ai/cc-kit@${GITHUB_REF_NAME#v}" && exit 0
             echo "Attempt $attempt failed"
             sleep 30
