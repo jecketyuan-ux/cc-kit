@@ -35,8 +35,9 @@ export {
   type InstallOrigin,
   type InstallReview,
   type SkillReview,
-  scanSkill,
+  type SkippedSkill,
 } from "./lib/review.js";
+export { type SkillScan, scanSkill } from "./lib/scan.js";
 export { listPackSkills, listPersonalSkills, listProjectSkills } from "./lib/skills.js";
 export { parseSkillSource, type SkillSource } from "./lib/source.js";
 export { VERSION } from "./version.js";

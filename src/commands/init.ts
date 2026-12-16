@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backupFile, displayPath, ensureDir, errorMessage } from "../lib/fs.js";
+import { bringsInAgentsMd, findInstructions, isAgentsMd } from "../lib/instructions.js";
 import {
   CLAUDE_MD,
   findClaudeMd,
@@ -32,6 +33,8 @@ export interface InitResult {
   skipped: string[];
   /** Existing files that already matched what `force` would write. */
   unchanged: string[];
+  /** Why CLAUDE.md was not written or changed, when that has to do with AGENTS.md. */
+  notices: string[];
   backups: { path: string; backup: string }[];
 }
 
@@ -44,14 +47,13 @@ export function initProject(options: InitOptions = {}): InitResult {
     merged: [],
     skipped: [],
     unchanged: [],
+    notices: [],
     backups: [],
   };
 
   const claudeDir = getProjectClaudeDir(cwd);
   const skillsDir = getProjectSkillsDir(cwd);
   const settingsPath = getProjectSettingsPath(cwd);
-  // Update the CLAUDE.md the project already has (root or .claude/), never add a second one.
-  const claudeMdPath = findClaudeMd(cwd) ?? join(claudeDir, CLAUDE_MD);
   const exampleSkillPath = join(skillsDir, EXAMPLE_SKILL_NAME, SKILL_FILENAME);
 
   // Work out the settings merge before writing anything, so a settings.json
@@ -64,7 +66,7 @@ export function initProject(options: InitOptions = {}): InitResult {
   ensureDir(claudeDir);
   ensureDir(skillsDir);
 
-  writeManagedFile(result, claudeMdPath, DEFAULT_CLAUDE_MD, force);
+  writeClaudeMd(result, cwd, force);
 
   if (mergedSettings === undefined) {
     writeManagedFile(result, settingsPath, DEFAULT_SETTINGS_JSON, force);
@@ -78,6 +80,25 @@ export function initProject(options: InitOptions = {}): InitResult {
 
   writeManagedFile(result, exampleSkillPath, EXAMPLE_SKILL_MD, force);
   return result;
+}
+
+/**
+ * Update the CLAUDE.md the project already has (root or .claude/), never add a
+ * second one. A project whose instructions are in AGENTS.md gets none: Claude
+ * Code would stop reading AGENTS.md.
+ */
+function writeClaudeMd(result: InitResult, cwd: string, force: boolean): void {
+  const existing = findClaudeMd(cwd);
+  const instructions = findInstructions(cwd);
+  if (instructions !== undefined && isAgentsMd(instructions)) {
+    result.notices.push(
+      `no CLAUDE.md written: Claude Code reads ${displayPath(instructions)} here, and would stop doing so if there were a CLAUDE.md`,
+    );
+  } else if (existing !== undefined && bringsInAgentsMd(existing)) {
+    result.notices.push(`kept ${displayPath(existing)} as it is: it brings in AGENTS.md`);
+  } else {
+    writeManagedFile(result, existing ?? join(getProjectClaudeDir(cwd), CLAUDE_MD), DEFAULT_CLAUDE_MD, force);
+  }
 }
 
 function writeManagedFile(result: InitResult, path: string, contents: string, force: boolean): void {
@@ -201,6 +222,9 @@ export function printInitResult(result: InitResult): void {
   }
   for (const path of result.merged) {
     console.log(`✓ merged cc-kit hooks into ${displayPath(path)}; other settings kept${suffix(path)}`);
+  }
+  for (const notice of result.notices) {
+    console.log(`• ${notice}`);
   }
   for (const path of result.unchanged) {
     console.log(`• unchanged ${displayPath(path)}`);

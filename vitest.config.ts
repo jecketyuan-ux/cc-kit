@@ -28,7 +28,7 @@ export default defineConfig({
       reporter: ["text", "html", "lcov"],
       // A floor just under the current unit-test numbers; raise it as tests grow.
       // Git and CLI paths are covered by the e2e project, which runs in subprocesses.
-      thresholds: { lines: 60, statements: 60, functions: 65, branches: 55 },
+      thresholds: { lines: 75, statements: 75, functions: 80, branches: 65 },
     },
   },
 });

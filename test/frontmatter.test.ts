@@ -113,18 +113,68 @@ describe("setFrontmatterName", () => {
   it("returns undefined when there is no usable frontmatter", () => {
     expect(setFrontmatterName("# no frontmatter\n", "x")).toBeUndefined();
     expect(setFrontmatterName("---\n- a\n- b\n---\n", "x")).toBeUndefined();
-    expect(setFrontmatterName("---\nname: [unclosed\n---\n", "x")).toBeUndefined();
+  });
+
+  it("works on broken YAML and keeps a byte order mark", () => {
+    expect(setFrontmatterName("---\nname: [old\ndescription: a: b\n---\nbody\n", "new")).toBe(
+      '---\nname: "new"\ndescription: a: b\n---\nbody\n',
+    );
+    expect(setFrontmatterName("---\r\ndescription: a: b\r\n---\r\nbody\r\n", "new")).toBe(
+      '---\r\nname: "new"\r\ndescription: a: b\r\n---\r\nbody\r\n',
+    );
+    expect(setFrontmatterName("\uFEFF---\nname: old\n---\nbody\n", "new")).toBe("\uFEFF---\nname: new\n---\nbody\n");
   });
 
   it("leaves the text alone when the name already matches", () => {
     expect(setFrontmatterName(VALID, "pr-review")).toBe(VALID);
+    const broken = '---\nname: "x"\ndescription: a: b\n---\nbody\n';
+    expect(setFrontmatterName(broken, "x")).toBe(broken);
   });
 });
 
-describe("byte order mark", () => {
-  it("explains a UTF-8 BOM instead of reporting missing frontmatter", () => {
-    const { issues } = validateSkillMarkdown(`\uFEFF${VALID}`, "pr-review");
-    expect(issues).toEqual([expect.objectContaining({ code: "byte-order-mark" })]);
+describe("severity", () => {
+  const codes = (content: string, name = "x"): string[] =>
+    validateSkillMarkdown(content, name).issues.map((issue) => `${issue.severity} ${issue.code}`);
+
+  it("warns about a byte order mark and still reads the fields", () => {
+    const { issues, parsed } = validateSkillMarkdown(`\uFEFF${VALID}`, "pr-review");
+    expect(issues).toEqual([expect.objectContaining({ severity: "warning", code: "byte-order-mark" })]);
     expect(issues[0]?.message).toContain("without BOM");
+    expect(parsed?.frontmatter.name).toBe("pr-review");
+  });
+
+  it("only warns about what Claude Code accepts", () => {
+    expect(codes("# no frontmatter\n")).toEqual(["warning missing-frontmatter"]);
+    expect(codes("---\n---\n# empty\n")).toEqual(["warning empty-frontmatter"]);
+    expect(codes(`---\nname: Other Name\ndescription: ${"d".repeat(2000)}\n---\n`)).toEqual([
+      "warning invalid-name",
+      "warning name-mismatch",
+      "warning description-too-long",
+    ]);
+  });
+
+  it("warns about YAML that Claude Code repairs", () => {
+    const { issues, parsed } = validateSkillMarkdown("---\nname: x\ndescription: Use when: asked\n---\n", "x");
+    expect(issues.map((issue) => issue.code)).toEqual(["invalid-yaml"]);
+    expect(issues[0]).toMatchObject({ severity: "warning", message: expect.stringContaining("Claude Code can still read it") });
+    expect(parsed?.frontmatter.description).toBe("Use when: asked");
+  });
+
+  it.each([
+    ["---\nname: x\ndescription: Use when: asked\n  for it\n---\n", "invalid-yaml"],
+    ['---\nname: x\ndescription: "Review" a pull request\n---\n', "invalid-yaml"],
+    ["---\n- name: x\n---\n", "frontmatter-not-mapping"],
+    ["---\nname: x\ndescription: d\n\n# Never closed\n", "unclosed-frontmatter"],
+    ["\n---\nname: x\ndescription: d\n---\n", "unclosed-frontmatter"],
+    ["---\nname: x\ndescription: a --- b\nallowed-tools: Read\n---\n", "early-frontmatter-end"],
+  ])("reports an error when Claude Code ignores fields: %j", (content, code) => {
+    expect(codes(content)).toContain(`error ${code}`);
+  });
+
+  it("keeps text from the file out of YAML messages", () => {
+    const { issues } = validateSkillMarkdown("---\nname: \u001b[2J[x\n\tdescription: d\n---\n", "x");
+    expect(issues[0]?.code).toBe("invalid-yaml");
+    expect(issues[0]?.message).not.toContain("\n");
+    expect(issues[0]?.message).not.toContain("\u001b");
   });
 });

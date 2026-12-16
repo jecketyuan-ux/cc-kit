@@ -1,204 +1,43 @@
-import { closeSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { displayPath } from "./fs.js";
-import { parseSkillMarkdown } from "./frontmatter.js";
-import { SKILL_FILENAME } from "./paths.js";
-
-const SCRIPT_EXTENSIONS = new Set([
-  ".sh",
-  ".bash",
-  ".zsh",
-  ".fish",
-  ".ps1",
-  ".psm1",
-  ".py",
-  ".js",
-  ".mjs",
-  ".cjs",
-  ".ts",
-  ".mts",
-  ".cts",
-  ".rb",
-  ".pl",
-  ".php",
-  ".lua",
-  ".bat",
-  ".cmd",
-  ".vbs",
-  ".exe",
-  ".dll",
-  ".so",
-  ".dylib",
-]);
-
-export interface SkillScan {
-  files: number;
-  /** Files that look runnable: known script/binary extension or a `#!` line. */
-  scripts: string[];
-  /** Other files with an executable bit (POSIX only). */
-  executables: string[];
-  symlinks: { path: string; target: string }[];
-  /** Entries of frontmatter `allowed-tools` (tools Claude may use without asking). */
-  allowedTools: string[];
-  /** One line per handler declared in frontmatter `hooks`. */
-  hooks: string[];
-}
+import { actsUnasked, hasFindings, isUnusualHidden, type SkillScan } from "./scan.js";
+import { printable, redactCredentials } from "./text.js";
 
 export interface SkillReview extends SkillScan {
   name: string;
   dest: string;
   /** An existing skill at `dest` will be replaced (`--force`). */
   replaces: boolean;
+  /** Files and folders of the source that are not installed, such as `.env`. */
+  leftOut?: string[];
 }
 
 export interface InstallOrigin {
   kind: "local" | "pack" | "git";
-  /** The argument as given to `skill add`. */
+  /** The argument as given to `skill add`, without credentials. */
   input: string;
   path?: string;
+  /** Without credentials. */
   url?: string;
   ref?: string;
   subpath?: string;
   commit?: string;
 }
 
+export interface SkippedSkill {
+  name: string;
+  /** Where it is in the source. */
+  path: string;
+  reason: string;
+  /** Path of the skill with the same name that is installed instead, if that is the reason. */
+  usedInstead?: string;
+}
+
 export interface InstallReview {
   origin: InstallOrigin;
   skills: SkillReview[];
-}
-
-export function hasFindings(scan: SkillScan): boolean {
-  return (
-    scan.scripts.length > 0 || scan.executables.length > 0 || scan.allowedTools.length > 0 || scan.hooks.length > 0
-  );
-}
-
-/** Inspect a skill directory without following symlinks. */
-export function scanSkill(dir: string): SkillScan {
-  const scan: SkillScan = { files: 0, scripts: [], executables: [], symlinks: [], allowedTools: [], hooks: [] };
-  const checkExecBit = process.platform !== "win32";
-
-  const walk = (abs: string, rel: string): void => {
-    const entries = readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const childAbs = join(abs, entry.name);
-      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink()) {
-        scan.symlinks.push({ path: childRel, target: readlinkSync(childAbs) });
-      } else if (entry.isDirectory()) {
-        walk(childAbs, childRel);
-      } else if (entry.isFile()) {
-        scan.files += 1;
-        if (SCRIPT_EXTENSIONS.has(extname(entry.name).toLowerCase()) || startsWithShebang(childAbs)) {
-          scan.scripts.push(childRel);
-        } else if (checkExecBit && (statSync(childAbs).mode & 0o111) !== 0) {
-          scan.executables.push(childRel);
-        }
-      }
-    }
-  };
-  walk(dir, "");
-
-  try {
-    const { frontmatter } = parseSkillMarkdown(readFileSync(join(dir, SKILL_FILENAME), "utf8"));
-    scan.allowedTools = parseAllowedTools(frontmatter["allowed-tools"]);
-    scan.hooks = summarizeHooks(frontmatter.hooks);
-  } catch {
-    // Invalid frontmatter is reported by validation, not here.
-  }
-  return scan;
-}
-
-function startsWithShebang(path: string): boolean {
-  const buffer = Buffer.alloc(2);
-  let fd: number | undefined;
-  try {
-    fd = openSync(path, "r");
-    return readSync(fd, buffer, 0, 2, 0) === 2 && buffer.toString("latin1") === "#!";
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) {
-      closeSync(fd);
-    }
-  }
-}
-
-/** Accepts a YAML list or a comma/space separated string; keeps `Bash(git log:*)` intact. */
-export function parseAllowedTools(value: unknown): string[] {
-  if (value == null) {
-    return [];
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => String(item).trim()).filter(Boolean);
-  }
-  if (typeof value !== "string") {
-    return [JSON.stringify(value)];
-  }
-  const tools: string[] = [];
-  let depth = 0;
-  let current = "";
-  for (const ch of value) {
-    if (ch === "(") {
-      depth += 1;
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-    }
-    if (depth === 0 && (ch === "," || /\s/.test(ch))) {
-      if (current.trim()) {
-        tools.push(current.trim());
-      }
-      current = "";
-    } else {
-      current += ch;
-    }
-  }
-  if (current.trim()) {
-    tools.push(current.trim());
-  }
-  return tools;
-}
-
-export function summarizeHooks(value: unknown): string[] {
-  if (value == null) {
-    return [];
-  }
-  if (typeof value !== "object" || Array.isArray(value)) {
-    return [`unrecognized hooks value: ${truncate(JSON.stringify(value))}`];
-  }
-  const lines: string[] = [];
-  for (const [event, groups] of Object.entries(value as Record<string, unknown>)) {
-    if (!Array.isArray(groups)) {
-      lines.push(`${event}: ${truncate(JSON.stringify(groups))}`);
-      continue;
-    }
-    for (const group of groups) {
-      const record = (group ?? {}) as Record<string, unknown>;
-      const matcher = typeof record.matcher === "string" && record.matcher ? ` [${record.matcher}]` : "";
-      const handlers = Array.isArray(record.hooks) ? record.hooks : [group];
-      for (const handler of handlers) {
-        lines.push(`${event}${matcher}: ${describeHandler(handler)}`);
-      }
-    }
-  }
-  return lines;
-}
-
-function describeHandler(handler: unknown): string {
-  if (handler == null || typeof handler !== "object") {
-    return truncate(JSON.stringify(handler));
-  }
-  const record = handler as Record<string, unknown>;
-  const type = typeof record.type === "string" ? record.type : "handler";
-  const detail = [record.command, record.url, record.tool, record.name, record.prompt].find(
-    (field) => typeof field === "string",
-  );
-  return detail === undefined ? truncate(JSON.stringify(record)) : `${type} ${truncate(String(detail))}`;
-}
-
-function truncate(text: string, max = 120): string {
-  const single = text.replace(/\s+/g, " ").trim();
-  return single.length > max ? `${single.slice(0, max - 1)}…` : single;
+  /** Skills of the source that will not be installed. */
+  skipped?: SkippedSkill[];
 }
 
 export function describeOrigin(origin: InstallOrigin): string {
@@ -213,57 +52,199 @@ export function describeOrigin(origin: InstallOrigin): string {
     if (origin.commit) {
       parts.push(`commit ${origin.commit.slice(0, 12)}`);
     }
-    return parts.join(", ");
+    return printable(redactCredentials(parts.join(", ")));
   }
   if (origin.kind === "pack") {
-    return `cc-kit starter pack (${origin.path ? displayPath(origin.path) : origin.input})`;
+    return `cc-kit starter pack (${origin.path ? displayPath(origin.path) : printable(origin.input)})`;
   }
   if (!origin.path) {
-    return origin.input;
+    return printable(origin.input);
   }
   const shown = displayPath(origin.path);
   return isAbsolute(shown) || shown.startsWith("~") ? shown : `./${shown}`;
 }
 
-const MAX_LISTED = 10;
+const MAX_LISTED_SKIPPED = 10;
+const MAX_LISTED_SYMLINKS = 10;
 
-function listSome(items: string[]): string {
-  if (items.length <= MAX_LISTED) {
-    return items.join(", ");
+/**
+ * A line for each skill that is not installed, up to 10. Skills of one folder
+ * whose names are taken share a line: some repositories hold whole sets of
+ * variants.
+ */
+export function describeSkipped(skipped: SkippedSkill[]): string[] {
+  const groups = new Map<string, SkippedSkill[]>();
+  for (const skill of skipped) {
+    const key = skill.usedInstead === undefined ? skill.path : dirname(skill.path);
+    groups.set(key, [...(groups.get(key) ?? []), skill]);
   }
-  return `${items.slice(0, MAX_LISTED).join(", ")}, … and ${items.length - MAX_LISTED} more`;
+  const lines = [...groups].slice(0, MAX_LISTED_SKIPPED).map(([folder, skills]) =>
+    printable(
+      skills.length === 1
+        ? skills.map(({ name, path, reason }) => `${name}${path === name ? "" : ` (${path})`}: ${reason}`).join()
+        : `${skills.length} skills in ${folder}: others with the same names are used instead. To add one of these too, pass its path and --name.`,
+    ),
+  );
+  const rest = [...groups.values()].slice(MAX_LISTED_SKIPPED).flat().length;
+  return rest > 0 ? [...lines, `${rest} more`] : lines;
 }
 
-/** Human-readable review shown before confirmation. */
-export function formatReview(review: InstallReview, cwd: string = process.cwd()): string {
-  const count = review.skills.length;
-  const lines = [`Review: ${count} skill${count === 1 ? "" : "s"} from ${describeOrigin(review.origin)}`];
-  for (const skill of review.skills) {
-    lines.push(`  ${skill.name} → ${displayPath(skill.dest, cwd)}${skill.replaces ? " (replaces existing)" : ""}`);
-    lines.push(`      ${skill.files} file${skill.files === 1 ? "" : "s"}`);
-    if (skill.scripts.length > 0) {
-      lines.push(`    ! scripts: ${listSome(skill.scripts)}`);
-    }
-    if (skill.executables.length > 0) {
-      lines.push(`    ! executable files: ${listSome(skill.executables)}`);
-    }
-    if (skill.allowedTools.length > 0) {
-      lines.push(`    ! allowed-tools (used without asking): ${skill.allowedTools.join(", ")}`);
-    }
-    for (const hook of skill.hooks) {
-      lines.push(`    ! hook: ${hook}`);
-    }
-    for (const link of skill.symlinks.slice(0, MAX_LISTED)) {
-      lines.push(`      symlink: ${link.path} → ${link.target}`);
-    }
-    if (skill.symlinks.length > MAX_LISTED) {
-      lines.push(`      … and ${skill.symlinks.length - MAX_LISTED} more symlinks`);
-    }
+const DEFAULT_WIDTH = 100;
+const MIN_WIDTH = 40;
+const BLOCK_INDENT = "        | ";
+
+/**
+ * Human-readable review shown before confirmation. What runs or is allowed is
+ * listed in full, and skills that act without being asked come first. `width`
+ * is the width of the terminal: text from a skill is wrapped behind a `|` so
+ * that its continuation cannot pass for a line of the review.
+ */
+export function formatReview(
+  review: InstallReview,
+  cwd: string = process.cwd(),
+  width: number = DEFAULT_WIDTH,
+): string {
+  const { skills, skipped = [] } = review;
+  const columns = Math.max(width, MIN_WIDTH);
+  const brief = skills.length > 1 ? skills.filter((skill) => !hasDetails(skill)) : [];
+  const detailed = skills.filter((skill) => !brief.includes(skill));
+  const unasked = detailed.filter(actsUnasked);
+  const rest = detailed.filter((skill) => !actsUnasked(skill));
+
+  const lines = [
+    `Review: ${skills.length} skill${skills.length === 1 ? "" : "s"} from ${describeOrigin(review.origin)}`,
+    ...[...unasked, ...rest.filter(hasFindings), ...rest.filter((skill) => !hasFindings(skill))].flatMap((skill) =>
+      describeSkill(skill, cwd, columns),
+    ),
+  ];
+  if (brief.length > 0) {
+    const names = brief.map((skill) => `${nameInList(skill.name)}${skill.replaces ? " (replaces existing)" : ""}`);
+    lines.push(...labelledList(`  ${brief.length} without scripts, hooks or permissions:`, names, columns));
+  }
+  if (skipped.length > 0) {
+    lines.push(...labelled(`  Not installed (${skipped.length}):`, describeSkipped(skipped), columns));
+  }
+  lines.push("");
+  if (skills.length > 1) {
+    lines.push(
+      unasked.length > 0
+        ? `${unasked.length} of ${skills.length} skills can run commands or skip permission prompts without being asked (listed first).`
+        : `None of the ${skills.length} skills can run commands or skip permission prompts without being asked.`,
+    );
   }
   lines.push(
-    "",
-    "Skills act with your permissions: scripts and hooks run code, and allowed-tools skip Claude Code's permission prompts.",
+    "This lists what the skills run and allow; it does not judge whether that is safe. Scripts and hooks run",
+    "with your permissions, and allowed-tools skip Claude Code's permission prompts.",
     "Install only from sources you trust.",
   );
   return lines.join("\n");
+}
+
+function hasDetails(skill: SkillReview): boolean {
+  const { hidden, large, symlinks, leftOut = [] } = skill;
+  return hasFindings(skill) || [hidden, large, symlinks, leftOut].some((list) => list.length > 0);
+}
+
+function describeSkill(skill: SkillReview, cwd: string, width: number): string[] {
+  const title = `${nameInList(skill.name)} → ${displayPath(skill.dest, cwd)}${skill.replaces ? " (replaces existing)" : ""}`;
+  const lines = wrap(title, width - 4).map((row, index) => `${index === 0 ? "  " : "    "}${row}`);
+  lines.push(`      ${skill.files} file${skill.files === 1 ? "" : "s"}, ${formatBytes(skill.bytes)}`);
+
+  const texts = (label: string, items: string[]): void => {
+    for (const item of items) {
+      lines.push(...labelled(`    ${label}:`, item.split(/\r\n|\n/).map(printable), width));
+    }
+  };
+  const list = (label: string, items: string[]): void => {
+    if (items.length > 0) {
+      lines.push(...labelledList(`    ${label}:`, items, width));
+    }
+  };
+
+  texts("! runs when the skill loads", skill.inlineCommands);
+  texts("! hook", skill.hooks);
+  texts("! frontmatter that cannot be parsed", skill.unreadable);
+  list("! allowed-tools (used without asking)", skill.allowedTools.map(printable));
+  list("! scripts", skill.scripts.map(nameInList));
+  list("! executable files", skill.executables.map(nameInList));
+  list("! programs and archives (not readable as text)", skill.binaries.map(nameInList));
+  list(`${skill.hidden.some(isUnusualHidden) ? "!" : " "} hidden`, skill.hidden.map(nameInList));
+  list(
+    "  large",
+    skill.large.map(({ path, bytes }) => `${nameInList(path)} (${formatBytes(bytes)})`),
+  );
+  list("  left out", (skill.leftOut ?? []).map(nameInList));
+  texts(
+    "  symlink",
+    skill.symlinks.slice(0, MAX_LISTED_SYMLINKS).map((link) => printable(`${link.path} → ${link.target}`)),
+  );
+  if (skill.symlinks.length > MAX_LISTED_SYMLINKS) {
+    lines.push(`      … and ${skill.symlinks.length - MAX_LISTED_SYMLINKS} more symlinks`);
+  }
+  return lines;
+}
+
+/** A file or skill name as a list item, quoted if it could be taken for two items or for part of the review. */
+function nameInList(name: string): string {
+  const shown = printable(name);
+  return /[,"→]|^ | $/.test(shown) ? `"${shown.replace(/"/g, '\\"')}"` : shown;
+}
+
+/** `label: text` on one line, or a marked block below the label when the text is too long or has several lines. */
+function labelled(label: string, rows: string[], width: number): string[] {
+  const line = `${label} ${rows[0] ?? ""}`;
+  if (rows.length <= 1 && displayWidth(line) <= width) {
+    return [line];
+  }
+  return [label, ...rows.flatMap((row) => wrap(row, width - BLOCK_INDENT.length)).map((row) => BLOCK_INDENT + row)];
+}
+
+function labelledList(label: string, items: string[], width: number): string[] {
+  const rows: string[] = [];
+  for (const [index, item] of items.entries()) {
+    const text = index < items.length - 1 ? `${item},` : item;
+    const last = rows.at(-1);
+    if (last !== undefined && displayWidth(`${last} ${text}`) <= width - BLOCK_INDENT.length) {
+      rows[rows.length - 1] = `${last} ${text}`;
+    } else {
+      rows.push(text);
+    }
+  }
+  return labelled(label, rows, width);
+}
+
+/** Cut a line into rows of at most `width` columns, at spaces where possible. */
+function wrap(text: string, width: number): string[] {
+  const rows: string[] = [];
+  let row = "";
+  let used = 0;
+  for (const ch of text) {
+    const size = displayWidth(ch);
+    if (used + size > width) {
+      const space = row.lastIndexOf(" ");
+      const cut = space > row.length / 2 ? space + 1 : row.length;
+      rows.push(row.slice(0, cut));
+      row = row.slice(cut);
+      used = displayWidth(row);
+    }
+    row += ch;
+    used += size;
+  }
+  return [...rows, row];
+}
+
+/** Terminal columns, counting everything beyond Latin letters as two. */
+function displayWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    width += ch <= "ɏ" ? 1 : 2;
+  }
+  return width;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1_000) {
+    return `${bytes} B`;
+  }
+  return bytes < 1_000_000 ? `${Math.round(bytes / 1_000)} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`;
 }

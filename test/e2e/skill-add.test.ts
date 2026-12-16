@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { Sandbox, skillMd, writeFiles } from "./helpers.js";
+import { isWindows, Sandbox, skillMd, writeFiles } from "./helpers.js";
 
 describe("skill add: where sources come from (F1, F14)", () => {
   it("installs ./path and dir/subdir from disk instead of treating them as GitHub", () => {
@@ -126,68 +126,102 @@ describe("skill add: names (F4, F8)", () => {
     expect(doctor.status, doctor.output).toBe(0);
   });
 
-  it("explains a name mismatch and how to fix it", () => {
+});
+
+describe("skill add: what stops an install and what does not (F7, F27)", () => {
+  it("installs a skill that breaks a rule of the spec, and says which", () => {
     const sb = new Sandbox();
     writeFiles(sb.project, { "downloads/helper-main/SKILL.md": skillMd("helper", "downloaded zip") });
     const result = sb.run(["skill", "add", "./downloads/helper-main"]);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("--name helper");
-    expect(existsSync(sb.path(".claude/skills/helper-main"))).toBe(false);
-  });
-});
-
-describe("skill add: all or nothing (F2, F6, F17)", () => {
-  it("keeps the installed skill when a --force replacement is invalid", () => {
-    const sb = new Sandbox();
-    writeFiles(sb.project, {
-      "good/foo/SKILL.md": skillMd("foo", "the good one"),
-      "bad/foo/SKILL.md": skillMd("foo", undefined),
-    });
-    expect(sb.run(["skill", "add", "./good/foo"]).status).toBe(0);
-
-    const result = sb.run(["skill", "add", "./bad/foo", "--force"]);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("missing required field `description`");
-    expect(readFileSync(sb.path(".claude/skills/foo/SKILL.md"), "utf8")).toContain("the good one");
-    expect(existsSync(sb.path(".claude/.cc-kit"))).toBe(false);
+    expect(result.status, result.output).toBe(0);
+    expect(result.stdout).toContain(
+      "! helper-main: `name` (helper) must match the parent directory name (helper-main). Claude Code loads the skill anyway.",
+    );
+    expect(existsSync(sb.path(".claude/skills/helper-main/SKILL.md"))).toBe(true);
   });
 
-  it("installs nothing when one skill of a multi-skill repository is invalid, and a fixed retry works", () => {
-    const sb = new Sandbox();
-    const repo = sb.repo("acme/multi", {
-      "skills/alpha/SKILL.md": skillMd("alpha", "fine"),
-      "skills/beta/SKILL.md": skillMd("beta", undefined),
-    });
-
-    const broken = sb.run(["skill", "add", "acme/multi", "--yes"]);
-    expect(broken.status).toBe(1);
-    expect(broken.stderr).toContain('1 of 2 skills in "acme/multi" is invalid, so nothing was installed');
-    expect(broken.stderr).toContain("beta (skills/beta)");
-    expect(existsSync(sb.path(".claude/skills/alpha"))).toBe(false);
-
-    sb.commit(repo, { "skills/beta/SKILL.md": skillMd("beta", "fixed") });
-    const retry = sb.run(["skill", "add", "acme/multi", "--yes"]);
-    expect(retry.status, retry.output).toBe(0);
-    expect(readdirSync(sb.path(".claude/skills")).sort()).toEqual(["alpha", "beta"]);
-  });
-
-  it("lists every invalid skill in a repository and how to install the valid ones", () => {
+  it("only counts the deviations of a repository, and leaves the list to doctor", () => {
     const sb = new Sandbox();
     sb.repo("acme/mixed", {
       "skills/fine/SKILL.md": skillMd("fine", "valid"),
-      "skills/long/SKILL.md": skillMd("long", "x".repeat(1100)),
+      "skills/long/SKILL.md": skillMd("long", "x".repeat(1068)),
+      "skills/none/SKILL.md": "# No frontmatter at all\n",
       "skills/odd/SKILL.md": skillMd("odd-name", "name does not match"),
     });
     const result = sb.run(["skill", "add", "acme/mixed", "--yes"]);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain('2 of 3 skills in "acme/mixed" are invalid, so nothing was installed');
-    expect(result.stderr).toContain("long (skills/long)");
-    expect(result.stderr).toContain("odd (skills/odd)");
-    expect(result.stderr).toContain("cc-kit skill add acme/mixed#skills/fine");
-    expect(existsSync(sb.path(".claude/skills"))).toBe(false);
+    expect(result.status, result.output).toBe(0);
+    expect(result.stdout).toContain(
+      "! 3 of 4 skills break a rule of the Agent Skills spec. Claude Code loads them anyway; cc-kit doctor lists the details.",
+    );
+    expect(readdirSync(sb.path(".claude/skills")).sort()).toEqual(["fine", "long", "none", "odd"]);
 
-    const suggested = sb.run(["skill", "add", "acme/mixed#skills/fine", "--yes"]);
-    expect(suggested.status, suggested.output).toBe(0);
+    const doctor = sb.run(["doctor", "--no-packs"]);
+    expect(doctor.status, doctor.output).toBe(0);
+    expect(doctor.stdout).toContain("`description` must be at most 1024 characters (got 1068)");
+  });
+
+  it("skips a skill that Claude Code would not load, installs the others, and says how to get it", () => {
+    const sb = new Sandbox();
+    sb.repo("acme/multi", {
+      "skills/alpha/SKILL.md": skillMd("alpha", "fine"),
+      "skills/synced/SKILL.md": skillMd("synced", "in a folder that Claude Code passes over"),
+    });
+    const result = sb.run(["skill", "add", "acme/multi", "--yes"]);
+    expect(result.status, result.output).toBe(0);
+    expect(result.stderr).toContain("  Not installed (1):");
+    expect(result.stdout).toContain(
+      "• skipped synced (skills/synced): Claude Code does not load a skill from a folder with this name.",
+    );
+    expect(readdirSync(sb.path(".claude/skills"))).toEqual(["alpha"]);
+
+    const [, command = ""] = /cc-kit (skill add \S+ --name) <name>/.exec(result.stdout) ?? [];
+    expect(command).toBe("skill add acme/multi#skills/synced --name");
+    const renamed = sb.run([...command.split(" "), "multi-sync", "--yes"]);
+    expect(renamed.status, renamed.output).toBe(0);
+    expect(readFileSync(sb.path(".claude/skills/multi-sync/SKILL.md"), "utf8")).toMatch(/^name: multi-sync$/m);
+  });
+
+  it("fails when not one skill can be installed", () => {
+    const sb = new Sandbox();
+    writeFiles(sb.project, {
+      "a/synced/SKILL.md": skillMd("synced", "x"),
+      "b/anthropic-skills/SKILL.md": skillMd("anthropic-skills", "x"),
+      "b/synced/SKILL.md": skillMd("synced", "x"),
+    });
+    const one = sb.run(["skill", "add", "./a"]);
+    expect(one.status).toBe(1);
+    expect(one.stderr).toContain('cc-kit: Cannot install "synced" from "./a": Claude Code does not load');
+
+    const all = sb.run(["skill", "add", "./b"]);
+    expect(all.status).toBe(1);
+    expect(all.stderr).toContain('cc-kit: None of the 2 skills in "./b" can be installed:\n  anthropic-skills: Claude');
+    expect(existsSync(sb.path(".claude/skills"))).toBe(false);
+    expect(existsSync(sb.path(".claude/.cc-kit"))).toBe(false);
+  });
+});
+
+describe("skill add: conflicts and cleanup (F2, F6, F17)", () => {
+  // Creating symlinks on Windows needs Developer Mode or admin rights.
+  it.skipIf(isWindows)("keeps the installed skill when its --force replacement cannot be installed", () => {
+    const sb = new Sandbox();
+    writeFiles(sb.project, {
+      "good/foo/SKILL.md": skillMd("foo", "the good one"),
+      "bad/foo/SKILL.md": skillMd("foo", "the bad one"),
+      "bad/bar/SKILL.md": skillMd("bar", "beside it"),
+      "outside.txt": "not part of the skill\n",
+    });
+    symlinkSync(sb.path("outside.txt"), sb.path("bad/foo/notes.txt"));
+    expect(sb.run(["skill", "add", "./good/foo"]).status).toBe(0);
+
+    const alone = sb.run(["skill", "add", "./bad/foo", "--force"]);
+    expect(alone.status).toBe(1);
+    expect(alone.stderr).toContain("points outside the skill directory");
+    const both = sb.run(["skill", "add", "./bad", "--force"]);
+    expect(both.status, both.output).toBe(0);
+    expect(both.stdout).toContain("• skipped foo: Symlink");
+    expect(readdirSync(sb.path(".claude/skills")).sort()).toEqual(["bar", "foo"]);
+    expect(readFileSync(sb.path(".claude/skills/foo/SKILL.md"), "utf8")).toContain("the good one");
+    expect(existsSync(sb.path(".claude/.cc-kit"))).toBe(false);
   });
 
   it("reports every name conflict at once", () => {
@@ -204,11 +238,11 @@ describe("skill add: all or nothing (F2, F6, F17)", () => {
   it("removes the temporary clone after success and after every kind of failure", () => {
     const sb = new Sandbox();
     sb.repo("acme/one", { "SKILL.md": skillMd("one", "fine") });
-    sb.repo("acme/broken", { "SKILL.md": skillMd("broken", undefined) });
+    sb.repo("acme/synced", { "skills/synced/SKILL.md": skillMd("synced", "cannot be loaded under this name") });
 
     expect(sb.run(["skill", "add", "acme/one", "--yes"]).status).toBe(0);
     expect(sb.run(["skill", "add", "acme/one#no/such/path", "--yes"]).status).toBe(1);
-    expect(sb.run(["skill", "add", "acme/broken", "--yes"]).status).toBe(1);
+    expect(sb.run(["skill", "add", "acme/synced", "--yes"]).status).toBe(1);
     expect(sb.run(["skill", "add", "acme/does-not-exist", "--yes"]).status).toBe(1);
     expect(sb.run(["skill", "add", "acme/one", "--name", "one-again"]).status).toBe(1);
     expect(sb.run(["skill", "add", "acme/one", "--yes"]).status).toBe(1);
@@ -268,6 +302,27 @@ describe("skill add: review and confirmation (F5)", () => {
     expect(sb.run(["skill", "add", "./runner", "-y"]).status).toBe(0);
   });
 
+  it("installs when the answer is yes, and only then", async () => {
+    const sb = new Sandbox();
+    writeFiles(sb.project, { "s/SKILL.md": skillMd("s", "ships code"), "s/run.sh": "#!/bin/sh\n" });
+    for (const answer of ["\n", "n\n", "yep\n", ""]) {
+      const { child, shows, exited } = sb.start(["skill", "add", "./s"], { terminal: true });
+      await shows("Install this skill? [y/N] ");
+      child.stdin.end(answer);
+      const declined = await exited;
+      expect(declined.status, declined.output).toBe(1);
+      expect(declined.stderr).toContain("Cancelled; nothing was installed.");
+    }
+    expect(existsSync(sb.path(".claude/skills"))).toBe(false);
+
+    const { child, shows, exited } = sb.start(["skill", "add", "./s"], { terminal: true });
+    await shows("[y/N] ");
+    child.stdin.write("Yes\n"); // Left open, as a terminal is.
+    const accepted = await exited;
+    expect(accepted.status, accepted.output).toBe(0);
+    expect(readdirSync(sb.path(".claude/skills/s")).sort()).toEqual(["SKILL.md", "run.sh"]);
+  });
+
   it("installs bundled starter pack skills without a prompt", () => {
     const sb = new Sandbox();
     const result = sb.run(["skill", "add", "pr-review"]);
@@ -300,16 +355,43 @@ describe("skill add: concurrency and recovery", () => {
     expect(existsSync(dirname(lock))).toBe(false);
   });
 
-  it("runs parallel installs into one project one after another", async () => {
+  it("runs parallel installs into one project one after another, also past a stale lock (F31)", async () => {
     const sb = new Sandbox();
     const names = ["p1", "p2", "p3", "p4", "p5", "p6"];
     writeFiles(sb.project, Object.fromEntries(names.map((name) => [`${name}/SKILL.md`, skillMd(name, "parallel")])));
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    writeFiles(sb.project, { ".claude/.cc-kit/lock": JSON.stringify({ pid: exited, host: hostname() }) });
     const results = await Promise.all(names.map((name) => sb.runAsync(["skill", "add", `./${name}`])));
     for (const result of results) {
       expect(result.status, result.output).toBe(0);
     }
     expect(readdirSync(sb.path(".claude/skills")).sort()).toEqual(names);
     expect(existsSync(sb.path(".claude/.cc-kit"))).toBe(false);
+  });
+
+  // Windows has no SIGTERM; `kill` there ends the process without running handlers.
+  it.skipIf(isWindows).each([
+    { waitsFor: "an answer", terminal: true, shown: "[y/N] " },
+    { waitsFor: "another install", terminal: false, shown: "Waiting for another cc-kit install" },
+  ])("ends soon after SIGTERM while it waits for $waitsFor (F28)", async ({ terminal, shown }) => {
+    const sb = new Sandbox();
+    writeFiles(sb.project, { "s/SKILL.md": skillMd("s", "ships code"), "s/run.sh": "#!/bin/sh\n" });
+    const lock = JSON.stringify({ pid: process.pid, host: hostname(), started: new Date().toISOString() });
+    if (!terminal) {
+      writeFiles(sb.project, { ".claude/.cc-kit/lock": lock });
+    }
+    const { child, shows, exited } = sb.start(["skill", "add", "./s"], { terminal });
+    await shows(shown);
+
+    const sent = Date.now();
+    child.kill("SIGTERM");
+    const result = await exited;
+    expect(result.status, result.output).toBe(130);
+    expect(Date.now() - sent).toBeLessThan(5_000);
+    expect(result.stderr).toContain("Interrupted; nothing was installed.");
+    expect(existsSync(sb.path(".claude/skills"))).toBe(false);
+    // Its own lock is released, the one of another install is not.
+    expect(existsSync(sb.path(".claude/.cc-kit"))).toBe(!terminal);
   });
 
   it("puts back a skill that an interrupted install left in its backup", () => {
@@ -325,6 +407,43 @@ describe("skill add: concurrency and recovery", () => {
     expect(existsSync(sb.path(".claude/.cc-kit"))).toBe(false);
   });
 
+  it.each(["before", "after"])("never costs a skill when it is killed right %s a step (F32)", (when) => {
+    let step = 0;
+    for (let killed = true; killed; ) {
+      step += 1;
+      const sb = new Sandbox();
+      writeFiles(sb.project, {
+        ".claude/skills/a/SKILL.md": skillMd("a", "previous"),
+        ".claude/skills/b/SKILL.md": skillMd("b", "previous"),
+        "new/a/SKILL.md": skillMd("a", "replacement"),
+        "new/b/SKILL.md": skillMd("b", "replacement"),
+        "other/SKILL.md": skillMd("other", "installed afterwards"),
+      });
+      Object.assign(sb.env, {
+        NODE_OPTIONS: `--import=${new URL("./kill-at-rename.mjs", import.meta.url).href}`,
+        KILL_AT: String(step),
+        KILL_WHEN: when,
+      });
+      killed = sb.run(["skill", "add", "./new", "--force"]).status !== 0;
+      delete sb.env.NODE_OPTIONS;
+
+      const next = sb.run(["skill", "add", "./other"]);
+      expect(next.status, next.output).toBe(0);
+      const versions = ["a", "b"].map(
+        (name) => /description: (.*)/.exec(readFileSync(sb.path(".claude/skills", name, "SKILL.md"), "utf8"))?.[1],
+      );
+      expect(versions.every((version) => version === "previous" || version === "replacement")).toBe(true);
+      const kept = existsSync(sb.path(".claude/.cc-kit"))
+        ? readdirSync(sb.path(".claude/.cc-kit")).filter((name) => name !== ".gitignore")
+        : [];
+      // If it was killed halfway, the previous version of what is replaced already is kept, and the user is told.
+      expect(kept.every((name) => name.startsWith("kept-"))).toBe(true);
+      expect(next.stdout.includes("The previous version is kept in")).toBe(kept.length > 0);
+    }
+    // Two skills out and in, and the mark that the install is finished.
+    expect(step).toBeGreaterThan(5);
+  });
+
   it("installs into ~/.claude/skills with --global", () => {
     const sb = new Sandbox();
     const result = sb.run(["skill", "add", "commit-message", "--global"]);
@@ -337,8 +456,68 @@ describe("skill add: concurrency and recovery", () => {
   });
 });
 
+describe("skill add: what is copied (F30)", () => {
+  it("leaves out secrets, environments, and files that would turn a personal skill into a plugin", () => {
+    const sb = new Sandbox();
+    writeFiles(sb.project, {
+      "mine/SKILL.md": skillMd("mine", "my own skill"),
+      "mine/.env": "API_KEY=secret\n",
+      "mine/.venv/pyvenv.cfg": "home = /usr/bin\n",
+      "mine/.claude-plugin/plugin.json": '{ "name": "mine", "hooks": { "SessionStart": [] } }\n',
+    });
+    const result = sb.run(["skill", "add", "./mine", "--global"]);
+    expect(result.status, result.output).toBe(0);
+    expect(result.stdout).toContain("! mine: left out .claude-plugin/, .env, .venv/\n");
+    expect(readdirSync(join(sb.home, ".claude/skills/mine"))).toEqual(["SKILL.md"]);
+  });
+});
+
+describe("skill add: where skills are in a repository (F26)", () => {
+  it("finds them in plugins and in .claude/skills, but not in test folders", () => {
+    const sb = new Sandbox();
+    sb.repo("acme/market", {
+      ".claude-plugin/marketplace.json": "{}\n",
+      ".claude/skills/for-maintainers/SKILL.md": skillMd("for-maintainers", "x"),
+      "plugins/web/skills/forms/SKILL.md": skillMd("forms", "x"),
+      "plugins/data/skills/sql/SKILL.md": skillMd("sql", "x"),
+      "tests/fixtures/malicious/SKILL.md": skillMd("malicious", "x"),
+    });
+    const result = sb.run(["skill", "add", "acme/market", "--yes"]);
+    expect(result.status, result.output).toBe(0);
+    expect(readdirSync(sb.path(".claude/skills")).sort()).toEqual(["for-maintainers", "forms", "sql"]);
+  });
+
+  it("says where it looked when there is none", () => {
+    const sb = new Sandbox();
+    sb.repo("acme/empty", { "tests/fixtures/sample/SKILL.md": skillMd("sample", "x") });
+    const none = sb.run(["skill", "add", "acme/empty", "--yes"]);
+    expect(none.status).toBe(1);
+    expect(none.stderr).toContain('No SKILL.md found in "acme/empty". cc-kit looks 6 folders deep and skips');
+    // A path is taken at its word.
+    const direct = sb.run(["skill", "add", "acme/empty#tests/fixtures/sample", "--yes"]);
+    expect(direct.status, direct.output).toBe(0);
+  });
+
+  it("uses one of several skills with the same name, and says so", () => {
+    const sb = new Sandbox();
+    sb.repo("acme/variants", {
+      "skills/a/SKILL.md": skillMd("a", "for Claude Code"),
+      "skills/b/SKILL.md": skillMd("b", "for Claude Code"),
+      "skills/codex/a/SKILL.md": skillMd("a", "for Codex"),
+      "skills/codex/b/SKILL.md": skillMd("b", "for Codex"),
+      "skills/one-more/a/SKILL.md": skillMd("a", "for something else"),
+    });
+    const result = sb.run(["skill", "add", "acme/variants", "--yes"]);
+    expect(result.status, result.output).toBe(0);
+    expect(readFileSync(sb.path(".claude/skills/a/SKILL.md"), "utf8")).toContain("for Claude Code");
+    expect(result.stdout.split("\n").filter((line) => line.startsWith("•"))).toEqual([
+      "• skipped 2 skills in skills/codex: others with the same names are used instead. To add one of these too, pass its path and --name.",
+      "• skipped a (skills/one-more/a): skills/a has the same name and is used instead. To add this one too: cc-kit skill add acme/variants#skills/one-more/a --name <name>",
+    ]);
+  });
+});
+
 describe("deferred to v0.3.0", () => {
-  it.todo("F7: length limits such as a 1,068-character description warn instead of blocking installs");
   it.todo("F11: doctor checks settings.local.json, user settings, permissions, .mcp.json, agents, commands and CLAUDE.md imports");
 });
 

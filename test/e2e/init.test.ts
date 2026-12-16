@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Sandbox, writeFiles } from "./helpers.js";
@@ -21,7 +21,7 @@ describe("init --force (F3, F9)", () => {
     expect(merged.env).toEqual(original.env);
     expect(merged.hooks.Stop).toEqual(original.hooks.Stop);
     expect(merged.hooks.SessionStart).toHaveLength(1);
-    expect(merged.hooks.PostToolUse).toHaveLength(1);
+    expect(Object.keys(merged.hooks)).toEqual(["Stop", "SessionStart"]);
     expect(JSON.parse(readFileSync(`${settingsPath}.bak`, "utf8"))).toEqual(original);
 
     const second = sb.run(["init", "--force"]);
@@ -64,6 +64,24 @@ describe("init --force (F3, F9)", () => {
   });
 });
 
+describe("a project with AGENTS.md (F25)", () => {
+  it("keeps its instructions, gets the rest, and doctor is content", () => {
+    const sb = new Sandbox();
+    writeFiles(sb.project, { "AGENTS.md": "# Team rules\n" });
+    const init = sb.run(["init"]);
+    expect(init.status, init.output).toBe(0);
+    expect(init.stdout).toContain(
+      "• no CLAUDE.md written: Claude Code reads AGENTS.md here, and would stop doing so if there were a CLAUDE.md",
+    );
+    expect(readdirSync(sb.path(".claude")).sort()).toEqual(["settings.json", "skills"]);
+
+    const doctor = sb.run(["doctor", "--no-packs"]);
+    expect(doctor.status, doctor.output).toBe(0);
+    expect(doctor.stdout).toContain("• [info] found project instructions (AGENTS.md)");
+    expect(doctor.stdout).toContain("0 error(s), 0 warning(s).");
+  });
+});
+
 describe("command output", () => {
   it("shows project paths relative to the current directory, each once", () => {
     const sb = new Sandbox();
@@ -77,7 +95,7 @@ describe("command output", () => {
 
     const doctor = sb.run(["doctor", "--no-packs"]);
     expect(doctor.status, doctor.output).toBe(0);
-    expect(doctor.stdout).toContain(`found project memory (${join(".claude", "CLAUDE.md")})`);
+    expect(doctor.stdout).toContain(`found project instructions (${join(".claude", "CLAUDE.md")})`);
     expect(doctor.stdout).not.toContain(sb.project);
 
     const remove = sb.run(["skill", "remove", "pr-review"]);

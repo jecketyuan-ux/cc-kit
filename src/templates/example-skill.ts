@@ -12,7 +12,7 @@ You are working in a repository that was scaffolded with [cc-kit](https://github
 
 ## Layout
 
-- Project memory: \`.claude/CLAUDE.md\` (or \`CLAUDE.md\` at the repo root)
+- Project instructions: \`CLAUDE.md\` (at the repo root or in \`.claude/\`), or \`AGENTS.md\` if there is no \`CLAUDE.md\`
 - Shared settings and hooks: \`.claude/settings.json\`
 - Project skills: \`.claude/skills/<name>/SKILL.md\`
 - Personal skills: \`~/.claude/skills/<name>/SKILL.md\`

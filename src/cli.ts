@@ -3,8 +3,9 @@ import { Command } from "commander";
 import { printDoctorReport, runDoctor } from "./commands/doctor.js";
 import { initProject, printInitResult } from "./commands/init.js";
 import { addSkill, InstallCancelledError, listSkills, printAddResult, removeSkill } from "./commands/skill.js";
-import { displayPath } from "./lib/fs.js";
+import { displayPath, errorMessage } from "./lib/fs.js";
 import { formatReview, type InstallReview } from "./lib/review.js";
+import { printable, printableLines, redactCredentials } from "./lib/text.js";
 import { VERSION } from "./version.js";
 
 const program = new Command();
@@ -72,9 +73,9 @@ skill
             process.stderr.write(`${message}\n`);
           },
           onReview: (review) => {
-            process.stderr.write(`${formatReview(review)}\n`);
+            process.stderr.write(`${formatReview(review, process.cwd(), process.stderr.columns)}\n`);
           },
-          confirm: confirmInstall,
+          confirm: (review) => confirmInstall(review, controller.signal),
         });
         printAddResult(result, Boolean(opts.global));
       } finally {
@@ -115,19 +116,20 @@ program.configureHelp({
   sortSubcommands: true,
 });
 
-async function confirmInstall(review: InstallReview): Promise<boolean> {
+async function confirmInstall(review: InstallReview, signal: AbortSignal): Promise<boolean> {
   if (!process.stdin.isTTY) {
     throw new Error(
       `Refusing to install without confirmation because stdin is not a terminal.\nAfter reviewing the details above, re-run with --yes:\n  ${rerunWith("--yes")}`,
     );
   }
   const count = review.skills.length;
-  return askYesNo(`Install ${count === 1 ? "this skill" : `these ${count} skills`}? [y/N] `);
+  return askYesNo(`Install ${count === 1 ? "this skill" : `these ${count} skills`}? [y/N] `, signal);
 }
 
-function askYesNo(question: string): Promise<boolean> {
+/** No answer, because of Ctrl-C, the end of the input or `signal`, is a no. */
+function askYesNo(question: string, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
-    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    const rl = createInterface({ input: process.stdin, output: process.stderr, signal });
     let answered = false;
     rl.on("SIGINT", () => rl.close());
     rl.on("close", () => {
@@ -147,7 +149,10 @@ function askYesNo(question: string): Promise<boolean> {
 /** The current command line with `flag` added, quoted for copy and paste. */
 function rerunWith(flag: string): string {
   const args = process.argv.slice(2);
-  return ["cc-kit", ...args, ...(args.includes(flag) ? [] : [flag])].map(quoteArg).join(" ");
+  const shown = args.map(redactCredentials);
+  const command = ["cc-kit", ...shown, ...(args.includes(flag) ? [] : [flag])].map(quoteArg).join(" ");
+  const hidden = shown.some((arg, index) => arg !== args[index]);
+  return `${printable(command)}${hidden ? "\n(the credentials in the URL are hidden here)" : ""}`;
 }
 
 function quoteArg(arg: string): string {
@@ -164,8 +169,8 @@ async function main(): Promise<void> {
   try {
     await program.parseAsync(process.argv);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`cc-kit: ${message}`);
+    // Last stop for text from git, the file system and the file names in it.
+    console.error(`cc-kit: ${printableLines(redactCredentials(errorMessage(error)))}`);
     process.exitCode = error instanceof InstallCancelledError && error.interrupted ? 130 : 1;
   }
 }

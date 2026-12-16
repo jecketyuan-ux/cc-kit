@@ -1,6 +1,17 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import { backupFile, copySkillTree, listSubdirectories, UnsafeSymlinkError } from "../src/lib/fs.js";
 import { writeFiles } from "./e2e/helpers.js";
@@ -35,6 +46,71 @@ describe("copySkillTree", () => {
     }
   });
 
+  it("leaves out dependencies, caches, secrets and local settings, and says so (F30)", () => {
+    const root = temp();
+    const src = join(root, "skill");
+    const kept = [
+      ".env.example",
+      ".envrc",
+      ".gitignore",
+      "SKILL.md",
+      "docs/.claude/settings.json",
+      "docs/env.md",
+      "templates/.claude-plugin/plugin.json",
+    ];
+    const leftOut = [
+      ".claude/skills/other/SKILL.md",
+      ".claude-plugin/plugin.json",
+      ".env",
+      ".env.local",
+      "docs/.claude/settings.local.json",
+      "scripts/.ENV",
+      "scripts/.venv/bin/activate",
+      "scripts/__pycache__/x.cpython-313.pyc",
+      "scripts/my-env/pyvenv.cfg",
+      "scripts/node_modules/x/index.js",
+    ];
+    writeFiles(src, Object.fromEntries([...kept, ...leftOut, ".git/HEAD", "docs/.DS_Store"].map((path) => [path, path])));
+
+    expect(copySkillTree(src, join(root, "out"))).toEqual([
+      ".claude-plugin/",
+      ".claude/",
+      ".env",
+      ".env.local",
+      "docs/.claude/settings.local.json",
+      "scripts/.ENV",
+      "scripts/.venv/",
+      "scripts/__pycache__/",
+      "scripts/my-env/",
+      "scripts/node_modules/",
+    ]);
+    expect(
+      readdirSync(join(root, "out"), { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => relative(join(root, "out"), join(entry.parentPath, entry.name)).split(sep).join("/"))
+        .sort(),
+    ).toEqual(kept);
+  });
+
+  it.skipIf(!posix)("drops links to what it leaves out (F30)", () => {
+    const root = temp();
+    const src = join(root, "skill");
+    writeFiles(src, { "SKILL.md": "skill", ".env": "KEY=1", "node_modules/.bin/x": "", "docs/a.md": "a" });
+    symlinkSync("../.env", join(src, "docs/config"));
+    symlinkSync("config", join(src, "docs/config-again"));
+    symlinkSync("node_modules", join(src, "modules"));
+    symlinkSync("docs/a.md", join(src, "a.md"));
+    expect(copySkillTree(src, join(root, "out"))).toEqual([
+      ".env",
+      "docs/config",
+      "docs/config-again",
+      "modules",
+      "node_modules/",
+    ]);
+    expect(readdirSync(join(root, "out")).sort()).toEqual(["SKILL.md", "a.md", "docs"]);
+    expect(readdirSync(join(root, "out/docs"))).toEqual(["a.md"]);
+  });
+
   it.skipIf(!posix)("recreates links inside the skill as relative links", () => {
     const root = temp();
     const src = join(root, "skill");
@@ -66,14 +142,14 @@ describe("copySkillTree", () => {
 });
 
 describe("listSubdirectories", () => {
-  it.skipIf(!posix)("includes symlinked directories and skips files, dangling links and dot directories", () => {
+  it.skipIf(!posix)("includes hidden and symlinked directories, and skips files and dangling links", () => {
     const root = temp();
     mkdirSync(join(root, "real"));
     mkdirSync(join(root, ".hidden"));
     writeFileSync(join(root, "file.txt"), "");
     symlinkSync(join(root, "real"), join(root, "linked"));
     symlinkSync(join(root, "missing"), join(root, "dangling"));
-    expect(listSubdirectories(root)).toEqual([join(root, "linked"), join(root, "real")]);
+    expect(listSubdirectories(root)).toEqual([join(root, ".hidden"), join(root, "linked"), join(root, "real")]);
   });
 });
 

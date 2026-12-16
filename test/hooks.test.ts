@@ -36,9 +36,14 @@ describe("validateHooksShape", () => {
     expect(diags.filter((d) => d.severity === "error")).toEqual([]);
   });
 
-  it("warns when hooks is missing", () => {
-    const diags = validateHooksShape(undefined);
-    expect(diags.some((d) => d.code === "missing-hooks")).toBe(true);
+  it("has nothing to say about settings without hooks (F35)", () => {
+    expect(validateHooksShape(undefined)).toEqual([]);
+    expect(validateHooksShape({})).toEqual([]);
+  });
+
+  it("knows the newer events (F35)", () => {
+    const handler = [{ hooks: [{ type: "command", command: "true" }] }];
+    expect(validateHooksShape({ Interrupt: handler, PreSkillShellCommand: handler })).toEqual([]);
   });
 
   it("errors when hooks is not an object", () => {

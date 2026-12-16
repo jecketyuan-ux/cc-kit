@@ -35,6 +35,7 @@ export interface SkillInfo {
 export type SkillScope = "project" | "personal" | "pack";
 
 export interface FrontmatterIssue {
+  severity: Severity;
   code: string;
   message: string;
 }
@@ -45,6 +46,7 @@ export const HOOK_EVENTS = [
   "Setup",
   "UserPromptSubmit",
   "UserPromptExpansion",
+  "PreSkillShellCommand",
   "PreToolUse",
   "PermissionRequest",
   "PermissionDenied",
@@ -59,6 +61,7 @@ export const HOOK_EVENTS = [
   "TaskCompleted",
   "Stop",
   "StopFailure",
+  "Interrupt",
   "TeammateIdle",
   "InstructionsLoaded",
   "ConfigChange",
