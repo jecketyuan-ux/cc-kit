@@ -59,11 +59,11 @@
     "yaml": "^2.8.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
-    "@types/node": "^22.15.3",
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
-    "tsup": "^8.5.0",
-    "typescript": "^5.8.3",
+    "tsup": "^9.0.0",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }
